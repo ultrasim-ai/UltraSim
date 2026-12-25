@@ -59,6 +59,9 @@ messages and replies.
 | `MFU` | Model FLOPs utilization of a Megatron training simulation (`mfu` of `metrics.json`): the FLOPs of its forward and backward passes, without recomputed operations, ÷ what its training GPUs do at their 16-bit dense matrix-multiply peak in `train_step_s` |
 | `HFU` | Hardware FLOPs utilization (`hfu` of `metrics.json`): as `MFU`, with the FLOPs of the recomputed operations |
 | `recomputed operation` | A forward operation that activation recomputation runs again inside the backward pass (`Operation.recomputed`). `HFU` counts its FLOPs; `MFU` does not |
+| `pipeline stage` | The ranks that hold one share of the model's layers under pipeline parallelism, a contiguous block that runs the same operations. It is not a phase of a training step's chain |
+| `stage schedule` | The order in which one pipeline stage starts the passes of a mini-batch's micro-batches and issues its transfers, waits and drains (`StageTrace.schedule`), as the framework's own schedule gives it |
+| `exposed wait` | The time from the moment a rank asks for a message from another pipeline stage until its arrival, summed over the rank's receives (`exposed_wait_s` of `breakdown.md`) |
 | `Trace` | What the recorder saw on one rank: operations in call order, no time (layer 1). Not a Chakra trace, not the public `ultrasim.trace` block and not a `TraceRecord` |
 | `Chakra trace` | The `.et` file of one rank, in the form ASTRA-sim reads. The `chakra_et` section names its files; the Chakra conversion turns them into an `OpGraph` |
 | `ultrasim.trace`; `Traces` | The public block that records a custom model, and the object it leaves: an `OpGraph` and the config it runs on |

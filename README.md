@@ -53,12 +53,17 @@ diverse workloads, parallelism strategies, hardware configurations, and network 
 | Tensor parallelism | ✅ | ✅ | ✅ |
 | Data parallelism | ✅ | ✅ (FSDP) | ✅ |
 | Expert parallelism | ✅ | ❌ | ✅ |
-| Pipeline parallelism | 🚧 | 🚧 | – |
+| Pipeline parallelism | ✅ ¹ | 🚧 | – |
 | Disaggregated prefill and decode | – | – | ✅ |
 | GPU calibration | ✅ | ✅ | ✅ |
 | CPU calibration | ✅ | ❌ | ✅ |
 
 ✅ supported · ❌ not supported · 🚧 in progress · – does not apply
+
+¹ Megatron pipeline parallelism is structurally verified, fidelity unmeasured. UltraSim refuses it together with
+virtual pipeline stages, expert parallelism or an MoE model, `overlap_grad_reduce`, `optimizer_cpu_offload`, tied
+embeddings, or a layer count that the pipeline size does not divide.
+[Experiment YAML](docs/experiment-yaml.md#pipeline-parallelism-with-megatron) lists the refusals.
 
 Your own PyTorch code and Chakra traces have no such limit: UltraSim simulates the
 operations and the collectives that they hold.
