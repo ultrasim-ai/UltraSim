@@ -216,7 +216,9 @@ def test_stage_transfers_pair_across_boundary(stage_count, stages):
 
 def test_stage_schedule_waits_each_transfer(stages):
     for stage in stages:
-        waited = [event.transfer for event in stage.schedule if isinstance(event, TransferWait)]
+        waited = [
+            event.transfer_index for event in stage.schedule if isinstance(event, TransferWait)
+        ]
         assert waited == [
             index for index, event in enumerate(stage.schedule) if isinstance(event, Transfer)
         ]
@@ -308,16 +310,23 @@ def test_pipeline_trace_rejects_forward_only(tmp_path, monkeypatch):
 
 
 class PipelineShape(NamedTuple):
-    """The parallel sizes of an experiment and the micro-batches of its one mini-batch."""
+    """The parallel sizes of an experiment, the micro-batches of its one mini-batch, and
+    whether each tensor-parallel rank holds its own part of the sequence between the layers."""
 
     stage_count: int
     tensor_parallel_size: int
     data_parallel_size: int
     micro_batch_count: int
+    is_sequence_parallel: bool = False
 
     @property
     def world_size(self) -> int:
         return self.stage_count * self.tensor_parallel_size * self.data_parallel_size
+
+    @property
+    def server_count(self) -> int:
+        """Servers of at most eight GPUs, the most whose concurrent host copies are measured."""
+        return -(-self.world_size // 8)
 
     def get_rank(self, tensor_rank: int, replica: int, stage: int) -> int:
         """Megatron's rank order `tp-cp-ep-dp-pp`: tensor parallel innermost, the pipeline
@@ -343,8 +352,8 @@ class PipelineShape(NamedTuple):
 
 
 EXPERIMENT_LAYER_COUNT = 4
-# two 64-token sequences a micro-batch, 64 hidden units, bf16; sequence parallelism is off
-EXPERIMENT_BOUNDARY_BYTES = 64 * 2 * 64 * 2
+# the hidden state of a micro-batch: two 64-token sequences, 64 hidden units, bf16
+EXPERIMENT_HIDDEN_BYTES = 64 * 2 * 64 * 2
 # tensor parallel size -> one rank's elements of the embedding (and of the output layer, its equal)
 # and of a layer: the split matrices, 8,192 + 4,096 + 49,152 whole, and two norms of 64
 TENSOR_PARALLEL_TO_ELEMENTS = {1: (65_536, 61_440 + 128), 2: (32_768, 30_720 + 128)}
@@ -376,7 +385,12 @@ def build_experiment(
                 "gpu": "H20",
                 "gpus": shape.world_size,
                 "machine_profile": str(
-                    machine_profile_dir(directory, gpu_count=shape.world_size, leaf_switch=True)
+                    machine_profile_dir(
+                        directory,
+                        gpu_count=shape.world_size,
+                        server_count=shape.server_count,
+                        leaf_switch=True,
+                    )
                 ),
             },
             "training": {
@@ -386,6 +400,7 @@ def build_experiment(
                     "pipeline_model_parallel_size": shape.stage_count,
                     "global_batch_size": sequence_count,
                     "micro_batch_size": 2,
+                    "sequence_parallel": shape.is_sequence_parallel,
                     **options,
                 },
                 "gpus": list(range(shape.world_size)),
@@ -439,6 +454,10 @@ class PipelineRun(NamedTuple):
         pytest.param(PipelineShape(2, 2, 1, 2), id="pp2_tp2"),
         pytest.param(PipelineShape(2, 1, 2, 2), id="pp2_dp2"),
         pytest.param(PipelineShape(2, 2, 2, 2), id="pp2_tp2_dp2"),
+        pytest.param(PipelineShape(4, 2, 2, 4), id="pp4_tp2_dp2"),
+        pytest.param(
+            PipelineShape(2, 2, 1, 2, is_sequence_parallel=True), id="pp2_tp2_sequence_parallel"
+        ),
         # more micro-batches than a pipeline of two stages and one more has in flight
         pytest.param(PipelineShape(2, 1, 1, 5), id="pp2_five_micro_batches"),
     ],
@@ -482,12 +501,15 @@ def test_pipeline_run_reports_each_stage(pipeline_run):
 
 
 def test_pipeline_run_messages_hold_boundary(pipeline_run):
-    stage_count, tensor_parallel_size, data_parallel_size, micro_batch_count = pipeline_run.shape
+    shape = pipeline_run.shape
     messages = pipeline_run.list_entries("message")
 
-    boundary_count = 2 * (stage_count - 1) * micro_batch_count
-    assert len(messages) == boundary_count * data_parallel_size * tensor_parallel_size
-    assert {message.bytes for message in messages} == {EXPERIMENT_BOUNDARY_BYTES}
+    boundary_count = 2 * (shape.stage_count - 1) * shape.micro_batch_count
+    assert len(messages) == boundary_count * shape.data_parallel_size * shape.tensor_parallel_size
+    message_bytes = EXPERIMENT_HIDDEN_BYTES
+    if shape.is_sequence_parallel:
+        message_bytes //= shape.tensor_parallel_size
+    assert {message.bytes for message in messages} == {message_bytes}
 
 
 def test_pipeline_run_messages_link_neighbours(pipeline_run):
@@ -532,15 +554,21 @@ def test_pipeline_run_tensor_collectives_stay(pipeline_run):
     group_to_hidden_count = collections.Counter()
     for group, collective in pipeline_run.list_collectives():
         if group != world and group not in data_groups:
-            group_to_hidden_count[group] += collective.bytes == EXPERIMENT_BOUNDARY_BYTES
+            group_to_hidden_count[group] += collective.bytes == EXPERIMENT_HIDDEN_BYTES
 
     expected = {}
     if shape.tensor_parallel_size > 1:
         for stage in stages:
-            # a layer reduces the hidden state after its attention and its MLP, and the gradient
-            # before each; so do the embedding's forward pass and the output layer's backward pass
-            count = 4 * EXPERIMENT_LAYER_COUNT // shape.stage_count
-            count += (stage == 0) + (stage == shape.stage_count - 1)
+            # a layer reduces the hidden state after its attention and its MLP, and so does the
+            # embedding; it reduces the gradient before each, and so does the output layer
+            output_reduction_count = 2 * EXPERIMENT_LAYER_COUNT // shape.stage_count + (stage == 0)
+            input_reduction_count = 2 * EXPERIMENT_LAYER_COUNT // shape.stage_count
+            input_reduction_count += stage == shape.stage_count - 1
+            count = output_reduction_count + input_reduction_count
+            if shape.is_sequence_parallel:
+                # an output is reduce-scattered and its gradient gathered; an input is gathered,
+                # gathered again for the weight's gradient, and its own gradient reduce-scattered
+                count = 2 * output_reduction_count + 3 * input_reduction_count
             for group in shape.list_tensor_groups(stage):
                 expected[group] = count * shape.micro_batch_count
     assert group_to_hidden_count == expected
@@ -562,9 +590,14 @@ def test_pipeline_run_gradient_sync_bytes(pipeline_run):
             for group in shape.list_data_groups(stage):
                 expected[group] = [buffer_bytes]
 
+    # with sequence parallelism these groups reduce-scatter the hidden state
+    hidden_groups = set()
+    if shape.is_sequence_parallel:
+        for stage in range(shape.stage_count):
+            hidden_groups.update(shape.list_tensor_groups(stage))
     group_to_synced_bytes = collections.defaultdict(list)
     for group, collective in pipeline_run.list_collectives():
-        if collective.kind == CollectiveKind.REDUCE_SCATTER:
+        if collective.kind == CollectiveKind.REDUCE_SCATTER and group not in hidden_groups:
             group_to_synced_bytes[group].append(collective.bytes)
     assert group_to_synced_bytes == expected
 
@@ -657,25 +690,6 @@ def test_pipeline_experiment_rejects_unmodelled(tmp_path, monkeypatch, changes, 
     with pytest.raises(error, match=message) as raised:
         run_resolved(experiment, tmp_path / "out", None)
     assert "pipeline_model_parallel_size 2" in str(raised.value)
-    assert not (tmp_path / "cache" / "traces").exists()
-
-
-@pytest.mark.parametrize(
-    ("train", "envelopes", "first_issue_ns", "condition"),
-    [
-        pytest.param(False, (), None, "forward-only pass", id="forward_only"),
-        pytest.param(True, (ROWS, ROWS), None, "Batch.envelopes", id="envelopes"),
-        pytest.param(True, (), {"micro_batch": [1]}, "first_issue_ns", id="first_issue"),
-    ],
-)
-def test_pipeline_firing_rejects_unmodelled(
-    tmp_path, monkeypatch, train, envelopes, first_issue_ns, condition
-):
-    monkeypatch.setenv("ULTRASIM_CACHE_DIR", str(tmp_path / "cache"))
-    batch = Batch(ROWS, (MICRO_BATCH_COUNT,), 2, envelopes)
-
-    with pytest.raises(NotImplementedError, match=f"{condition}.*pipeline_model_parallel_size 2"):
-        build_engine(tmp_path, train=train).cost(batch, None, first_issue_ns)
     assert not (tmp_path / "cache" / "traces").exists()
 
 

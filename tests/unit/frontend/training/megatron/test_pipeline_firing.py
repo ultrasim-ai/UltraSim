@@ -5,6 +5,7 @@
 for each micro-batch count, and what it refuses before any trace."""
 
 import dataclasses
+import json
 import types
 
 import pytest
@@ -31,9 +32,14 @@ def record_nothing(*_):
     """The engine's record step; every trace is given."""
 
 
+def read_tiny_model(tmp_path, family: str) -> dict:
+    config = builders.tiny_hf_config(tmp_path, family) / "config.json"
+    return {"config": json.loads(config.read_text(encoding="utf-8"))}
+
+
 def create_engine(tmp_path, *, train: bool = True) -> MegatronEngine:
-    """Two stages of one rank each on a full mesh, whose host takes 100 ns an operation and
-    1,000 ns a collective, a transfer and a drain."""
+    """A tiny dense model on two stages of one rank each on a full mesh, whose host takes 100 ns an
+    operation and 1,000 ns a collective, a transfer and a drain."""
     categories = [
         ("launch", "megatron", f"{name} call", 100)
         for name in ("framework_forward", "framework_backward", "autograd_pass_start", "aten.mm")
@@ -43,7 +49,7 @@ def create_engine(tmp_path, *, train: bool = True) -> MegatronEngine:
         ("sync", "device", "call", 1_000, "measured"),
     ]
     return MegatronEngine(
-        {"config": {}},
+        read_tiny_model(tmp_path, "llama"),
         {
             "world_size": 2,
             "tensor_parallel": 1,
@@ -65,7 +71,7 @@ def create_engine(tmp_path, *, train: bool = True) -> MegatronEngine:
 
 
 def hold_trace(engine: MegatronEngine, micro_batch_count: int) -> None:
-    stages = builders.pipeline_stages(2, micro_batch_count)
+    stages = builders.build_pipeline_stages(2, micro_batch_count)
     engine.traces[engine.trace_key(ROWS, micro_batch_count)] = TracedPipeline(stages, 0.0)
 
 
@@ -112,19 +118,31 @@ def test_pipeline_cost_groups_micro_batch_counts(tmp_path):
     assert report["micro_batch_hardware_flops"] == 36_000
 
 
-@pytest.mark.parametrize("option", ["overlap_grad_reduce", "optimizer_cpu_offload"])
-def test_pipeline_cost_rejects_engine_option(tmp_path, monkeypatch, option):
+@pytest.mark.parametrize(
+    ("option", "loads", "condition"),
+    [
+        pytest.param("overlap_grad_reduce", None, "overlap_grad_reduce", id="overlap"),
+        pytest.param("optimizer_cpu_offload", None, "optimizer_cpu_offload", id="offload"),
+        pytest.param("expert_parallel", None, "expert_model_parallel_size 2", id="expert_parallel"),
+        pytest.param("moe_model", None, "model of 2 MoE layers", id="moe_model"),
+        pytest.param(None, ((1, 3),), "MoE loads", id="loads"),
+    ],
+)
+def test_pipeline_cost_rejects_engine_option(tmp_path, monkeypatch, option, loads, condition):
     """An engine that no experiment's options were checked for."""
     monkeypatch.setenv("ULTRASIM_CACHE_DIR", str(tmp_path / "cache"))
     engine = create_engine(tmp_path)
     option_to_fields = {
         "overlap_grad_reduce": {"parallelism": {**engine.parallelism, "overlap_grad_reduce": True}},
         "optimizer_cpu_offload": {"optimizer_offload_fraction": 1.0},
+        "expert_parallel": {"parallelism": {**engine.parallelism, "expert_parallel": 2}},
+        "moe_model": {"model": read_tiny_model(tmp_path, "qwen3_moe")},
+        None: {},
     }
     engine = dataclasses.replace(engine, **option_to_fields[option])
 
-    with pytest.raises(NotImplementedError, match=f"{option}.*pipeline_model_parallel_size 2"):
-        engine.cost(Batch(ROWS, (2,), 1), None)
+    with pytest.raises(NotImplementedError, match=f"{condition}.*pipeline_model_parallel_size 2"):
+        engine.cost(Batch(ROWS, (2,), 1), loads)
     assert not (tmp_path / "cache").exists()
 
 

@@ -41,7 +41,7 @@ def wait(launch_id: int, *, backward: bool = False) -> tracing.Operation:
     return tracing.Operation(name="all_reduce_wait", waited_launch_id=launch_id, backward=backward)
 
 
-def stage_trace(operations: list[tracing.Operation], schedule: tuple) -> StageTrace:
+def build_stage_trace(operations: list[tracing.Operation], schedule: tuple) -> StageTrace:
     return StageTrace(
         stage_index=1, workload=tracing.Trace(2, operations), parameters={}, schedule=schedule
     )
@@ -49,7 +49,7 @@ def stage_trace(operations: list[tracing.Operation], schedule: tuple) -> StageTr
 
 def assemble_unpriced(operations: list[tracing.Operation], schedule: tuple):
     unpriced_ns = [0] * len(operations)
-    return assemble_stage(stage_trace(operations, schedule), unpriced_ns, unpriced_ns)
+    return assemble_stage(build_stage_trace(operations, schedule), unpriced_ns, unpriced_ns)
 
 
 def test_pass_starts_place_their_segments():
@@ -133,7 +133,7 @@ def test_pass_split_rejects_absent_pass(backward, absent_pass):
 
 def test_copies_carry_operation_prices():
     operations = [compute("embed"), compute("loss"), compute("loss_grad", backward=True)]
-    stage = stage_trace(operations, (FORWARD, FORWARD, BACKWARD, BACKWARD))
+    stage = build_stage_trace(operations, (FORWARD, FORWARD, BACKWARD, BACKWARD))
 
     assembled = assemble_stage(stage, [10, 20, 30], [1, 2, 3])
 

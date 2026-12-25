@@ -469,13 +469,14 @@ class PipelinePeer:
 
 @dataclasses.dataclass(frozen=True)
 class _RecordedWork:
-    """The work object of the transfer at `transfer` of `events`; a wait on it is recorded there."""
+    """The work object of the transfer at `transfer_index` of `events`; a wait on it is recorded
+    there."""
 
     events: list[ScheduleEvent]
-    transfer: int
+    transfer_index: int
 
     def wait(self) -> None:
-        self.events.append(TransferWait(self.transfer))
+        self.events.append(TransferWait(self.transfer_index))
 
 
 def record_stage_schedule(

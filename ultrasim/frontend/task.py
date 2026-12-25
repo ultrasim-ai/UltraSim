@@ -112,7 +112,8 @@ class TaskResult:
     the traced rank's recorded FLOPs over its forward and backward passes, with the operations run
     again inside activation recomputation (`rank_hardware_flops`) and without them
     (`rank_model_flops`), and that rank's device ms by operator name (`operator_to_ms`), the closing
-    parts' among them; other work leaves these empty."""
+    parts' among them; other work leaves these empty. With pipeline parallelism one rank of each
+    stage is traced: the FLOPs are the mean of these ranks, and the device ms their sum."""
 
     phases: tuple[Phase, ...]
     sim_calls: tuple[SimCall, ...]

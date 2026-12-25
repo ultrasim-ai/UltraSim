@@ -871,7 +871,7 @@ def tiny_hf_config(
 # Pipeline stages of a training mini-batch
 
 
-def stage_schedule(
+def build_stage_schedule(
     stage_index: int, stage_count: int, micro_batch_count: int, boundary_bytes: int
 ) -> tuple:
     """Stage `stage_index`'s events in a 1F1B mini-batch of at least `stage_count` micro-batches:
@@ -917,7 +917,7 @@ def stage_schedule(
     return tuple(events)
 
 
-def pipeline_stages(
+def build_pipeline_stages(
     stage_count: int,
     micro_batch_count: int,
     *,
@@ -927,11 +927,11 @@ def pipeline_stages(
 ) -> tuple:
     """The `StageTrace` of each of `stage_count` stages, recorded on the first rank of its block of
     tensor parallel x data parallel ranks, tensor parallel innermost: each pass a compute, and at
-    tensor parallel > 1 an all-reduce of 1,024 bytes and its wait; `stage_schedule`'s events; a
-    gradient zeroing of one compute; at data parallel > 1 a gradient sync, a reduce-scatter of
-    1,000 bytes a stage up to it and its wait; an optimizer step of an all-reduce of 4 bytes over
-    the world, its wait and a compute. Stage s holds 100 x (s + 1) dense parameters, and its
-    computes do 1,000 x (s + 1) FLOPs forward and twice that backward."""
+    tensor parallel > 1 an all-reduce of 1,024 bytes and its wait; the events of
+    `build_stage_schedule`; a gradient zeroing of one compute; at data parallel > 1 a gradient sync,
+    a reduce-scatter of 1,000 bytes a stage up to it and its wait; an optimizer step of an
+    all-reduce of 4 bytes over the world, its wait and a compute. Stage s holds 100 x (s + 1)
+    dense parameters, and its computes do 1,000 x (s + 1) FLOPs forward and twice that backward."""
     from ultrasim.frontend import tracing
     from ultrasim.frontend.training.pipeline import StageTrace
 
@@ -992,7 +992,7 @@ def pipeline_stages(
                 stage_index,
                 tracing.Trace(world_size, operations, scopes=scopes),
                 {"expert": 0, "dense": parameter_count, "gradient_elements": parameter_count},
-                stage_schedule(stage_index, stage_count, micro_batch_count, boundary_bytes),
+                build_stage_schedule(stage_index, stage_count, micro_batch_count, boundary_bytes),
             )
         )
     return tuple(stages)

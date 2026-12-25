@@ -41,10 +41,10 @@ class Transfer:
 
 @dataclass(frozen=True)
 class TransferWait:
-    """The stage waits on an earlier transfer; `transfer` is that `Transfer`'s index among all the
-    events of the schedule."""
+    """The stage waits on an earlier transfer; `transfer_index` is that `Transfer`'s index among all
+    the events of the schedule."""
 
-    transfer: int
+    transfer_index: int
 
 
 @dataclass(frozen=True)
@@ -178,11 +178,12 @@ def _check_transfer_waits(schedule: Sequence[ScheduleEvent]) -> None:
     """Refuse a wait that names no earlier transfer of `schedule`."""
     for index, event in enumerate(schedule):
         if isinstance(event, TransferWait) and not (
-            0 <= event.transfer < index and isinstance(schedule[event.transfer], Transfer)
+            0 <= event.transfer_index < index
+            and isinstance(schedule[event.transfer_index], Transfer)
         ):
             raise ValueError(
-                f"event {index} waits event {event.transfer}, which is no earlier transfer of "
-                "the stage schedule"
+                f"event {index} waits event {event.transfer_index}, which is no earlier transfer "
+                "of the stage schedule"
             )
 
 
@@ -312,11 +313,13 @@ def _add_messages(
         messages[source, destination] = [
             [
                 builder.add_message(
-                    source * block_size + position, destination * block_size + position, size
+                    source * block_size + position,
+                    destination * block_size + position,
+                    payload_bytes,
                 )
                 for position in range(block_size)
             ]
-            for size in sent
+            for payload_bytes in sent
         ]
     return messages
 
@@ -476,9 +479,9 @@ def _add_rank_mini_batch(
                 lanes, event, name, message, issue_ns
             )
         elif isinstance(event, TransferWait):
-            position = event_index_to_position[event.transfer]
-            if stage.schedule[event.transfer].is_send:
-                lanes.add_launch_wait(f"send_{event.transfer}_wait", position)
+            position = event_index_to_position[event.transfer_index]
+            if stage.schedule[event.transfer_index].is_send:
+                lanes.add_launch_wait(f"send_{event.transfer_index}_wait", position)
             else:
                 lanes.stream = sorted({*lanes.stream, position})
         elif isinstance(event, Drain):

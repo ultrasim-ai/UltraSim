@@ -162,14 +162,8 @@ before any trace:
 | `optimizer_cpu_offload: true` | The option is not modelled across pipeline stages. |
 | A layer count (`num_layers`, else the model's own count) that `pipeline_model_parallel_size` does not divide | An uneven split is not modelled. |
 
-It refuses these later, when it first knows them:
-
-| Refused | When | Why |
-| --- | --- | --- |
-| Tied embeddings | When it builds the model | The all-reduce of the embedding group is not traced. |
-| Packed micro-batches (`Batch.envelopes`) | When it costs the step | A mini-batch is one program of micro-batches of equal rows. |
-| Extra host time of a first launch (`first_issue_ns`) | When it costs the step | A mini-batch is one program, so its first micro-batch is not launched apart. |
-| A forward-only pass | When it costs the step | Only the stage schedule of a training mini-batch is simulated. |
+It refuses tied embeddings later, when it builds the model, because the all-reduce of the embedding
+group is not traced.
 
 `overlap_p2p_comm` is not an option that UltraSim takes, so UltraSim refuses it at any pipeline size.
 [`ultrasim calibrate --type gpu`](calibration.md) also refuses an experiment with

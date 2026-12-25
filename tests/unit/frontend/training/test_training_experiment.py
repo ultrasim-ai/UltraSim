@@ -222,7 +222,21 @@ def test_calculate_utilization_scales_by_ranks():
     }
 
 
-def test_format_operator_section_orders_top_five():
+@pytest.mark.parametrize(
+    ("has_pipeline_stages", "sentence"),
+    [
+        pytest.param(
+            False, "The five operators with the most device time on the traced rank.", id="one_rank"
+        ),
+        pytest.param(
+            True,
+            "The five operators with the most device time, summed over one rank of each pipeline "
+            "stage.",
+            id="pipeline",
+        ),
+    ],
+)
+def test_format_operator_section_orders_top_five(has_pipeline_stages, sentence):
     operator_to_ms = {
         "aten::sum": 300.0,
         "te::rmsnorm_fwd": 1_000.0,
@@ -234,10 +248,10 @@ def test_format_operator_section_orders_top_five():
     }
 
     # each share is of all seven operators' 10 s, and the two of 1 s are in name order
-    assert format_operator_section(operator_to_ms) == """
+    assert format_operator_section(operator_to_ms, has_pipeline_stages) == f"""
 ## Operators
 
-The five operators with the most device time on the traced rank.
+{sentence}
 
 | operator | device_s | share |
 | --- | --- | --- |

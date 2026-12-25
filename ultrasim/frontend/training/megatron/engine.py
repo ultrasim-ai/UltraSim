@@ -58,7 +58,7 @@ from ultrasim.frontend.training.pipeline import (
     build_op_graph,
 )
 
-from .model import megatron_provider
+from .model import megatron_provider, moe_layer_count
 
 
 @dataclass(frozen=True)
@@ -229,10 +229,10 @@ class MegatronEngine:
     def record_memory(self, rows, micro_batch_count: int):
         """The recording (`Trace`) whose `peak_memory` is a rank's on micro-batches of `rows`,
         `micro_batch_count` of them an optimizer step: the micro-batch's own trace, or, where the
-        time model traces another run, a recording of this one. It does so under pipeline
-        parallelism, which it refuses, for the stage that peaks highest
-        (`trace.megatron_stage_micro_batches`), and with the optimizer offloaded or precision-aware,
-        whose host part it prices apart (`offloaded_calls`)."""
+        time model traces another run, a recording of this one
+        (`trace.megatron_stage_micro_batches`). It traces another run under pipeline parallelism,
+        where the recording is that of the stage that peaks highest, and with the optimizer
+        offloaded or precision-aware, whose host part it prices apart (`offloaded_calls`)."""
         optimizer_options = {}
         if self.optimizer_offload_fraction > 0:
             optimizer_options = {
@@ -289,7 +289,7 @@ class MegatronEngine:
         }
         return dataclasses.replace(self, parallelism=parallelism).trace(rows)
 
-    def _check_pipeline_firing(self, batch, first_issue_ns: dict | None) -> None:
+    def _check_pipeline_firing(self, batch, loads, first_issue_ns: dict | None) -> None:
         """Refuse what one program of a whole training mini-batch does not carry."""
         pipeline = f"pipeline_model_parallel_size {self.parallelism['pipeline_parallel']}"
         if not self.train:
@@ -318,6 +318,23 @@ class MegatronEngine:
                 f"{self.optimizer_offload_fraction}) at {pipeline}: the host's phases run between "
                 f"the gradient sync and the optimizer step, which are one program"
             )
+        expert_parallel = self.parallelism.get("expert_parallel", 1)
+        if expert_parallel > 1:
+            raise NotImplementedError(
+                f"expert_model_parallel_size {expert_parallel} at {pipeline}: expert parallelism "
+                f"is not modelled across pipeline stages"
+            )
+        if loads:
+            raise NotImplementedError(
+                f"measured MoE loads of {len(loads)} layers at {pipeline}: only a dense model is "
+                f"modelled across pipeline stages"
+            )
+        expert_layer_count = moe_layer_count(self.model["config"])
+        if expert_layer_count:
+            raise NotImplementedError(
+                f"a model of {expert_layer_count} MoE layers at {pipeline}: only a dense model is "
+                f"modelled across pipeline stages"
+            )
 
     def cost(
         self,
@@ -333,11 +350,12 @@ class MegatronEngine:
         `contextvars` context. Returns the merged report (`merged_reports`). At pipeline
         parallel > 1 a group is the mini-batches of one micro-batch count, since each count has a
         schedule of its own; a forward-only pass, packed micro-batches, `first_issue_ns`,
-        `overlap_grad_reduce` and an offloaded optimizer are refused there before any trace."""
+        `overlap_grad_reduce`, an offloaded optimizer, expert parallelism, a model with MoE layers
+        and `loads` are refused there before any trace."""
         groups = batch.groups()
         pipeline_parallel = self.parallelism.get("pipeline_parallel", 1)
         if pipeline_parallel > 1:
-            self._check_pipeline_firing(batch, first_issue_ns)
+            self._check_pipeline_firing(batch, loads, first_issue_ns)
             groups = tuple(
                 (batch.rows, (micro_batch_count,) * mini_batch_count)
                 for micro_batch_count, mini_batch_count in collections.Counter(
@@ -740,9 +758,10 @@ def sum_operator_ms(operations, device_ns) -> collections.Counter:
 
 
 def sum_micro_batch_work(launched_micro_batches) -> dict:
-    """The report's FLOPs and operator ms of a firing's micro-batches on the traced rank: each
-    `(operations, device ns, launch count)` traced micro-batch's (`count_flops`, `sum_operator_ms`)
-    times its count."""
+    """The report's FLOPs and operator ms of a firing's micro-batches, summed over
+    `launched_micro_batches`: each `(operations, device ns, launch count)` traced micro-batch's
+    (`count_flops`, `sum_operator_ms`) times its count. The sums are the traced rank's, or, where
+    the micro-batches are those of every pipeline stage, one rank of each stage's together."""
     hardware_flops = model_flops = 0
     operator_to_ms = collections.Counter()
     for operations, device_ns, launch_count in launched_micro_batches:

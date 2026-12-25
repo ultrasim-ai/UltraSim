@@ -103,8 +103,8 @@ One simulation then covers a whole mini-batch with its closing parts. Therefore 
 that depends on the parameter count uses the stage with the most parameters.
 
 For Megatron training only, `breakdown.md` also holds a table under the heading `## Operators`. It lists the five
-operators with the most device time on the traced rank (rank 0). With pipeline parallelism above 1, the table
-covers one rank of each stage: each time is the sum over these ranks.
+operators with the most device time. With pipeline parallelism 1, the table covers the traced rank (rank 0). With
+pipeline parallelism above 1, it covers one rank of each stage, and each time is the sum over these ranks.
 
 | Column | Description |
 | --- | --- |

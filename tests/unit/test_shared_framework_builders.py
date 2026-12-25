@@ -55,7 +55,7 @@ def test_stage_schedule_follows_1f1b():
             return f"{'>' if event.is_send else '<'}{event.peer_stage}"
         return "w" if isinstance(event, pipeline.TransferWait) else "d"
 
-    schedule = builders.stage_schedule(1, 3, 3, 4096)
+    schedule = builders.build_stage_schedule(1, 3, 3, 4096)
 
     assert " ".join(format_event(event) for event in schedule) == (
         "<0 w d F >2 w d "
@@ -63,7 +63,9 @@ def test_stage_schedule_follows_1f1b():
         "F >2 <2 w w d B >0 w d "
         "<2 w d B >0 w d"
     )
-    waited = [event.transfer for event in schedule if isinstance(event, pipeline.TransferWait)]
+    waited = [
+        event.transfer_index for event in schedule if isinstance(event, pipeline.TransferWait)
+    ]
     assert waited == [
         index for index, event in enumerate(schedule) if isinstance(event, pipeline.Transfer)
     ]

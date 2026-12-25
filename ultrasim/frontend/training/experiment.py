@@ -99,12 +99,12 @@ class MegatronTrainingTask:
 
 
 def task_result(report: dict, phases: tuple, host_profile, mini_batch_count: int) -> TaskResult:
-    """A firing's result from its merged report (`MegatronEngine.cost`): each micro-batch launch
-    used as many times as its engine launch entry counts, the pricer and `host_profile` read; the
-    device ms priced at each label and of each operator, the micro-batches'
-    (`micro_batch_label_to_ms`, `micro_batch_operator_to_ms`) and each mini-batch scope's run
-    `mini_batch_count` times, as the chain charges them (`mini_batch_chain`); and the traced rank's
-    FLOPs, the micro-batches' alone."""
+    """A firing's result from its merged report (`MegatronEngine.cost`): each launch, of a
+    micro-batch or with pipeline parallelism of a whole mini-batch, used as many times as its
+    engine launch entry counts, the pricer and `host_profile` read; the device ms priced at each
+    label and of each operator, the micro-batches' (`micro_batch_label_to_ms`,
+    `micro_batch_operator_to_ms`) and each mini-batch scope's run `mini_batch_count` times; and a
+    rank's FLOPs, the micro-batches' alone. `TaskResult` states the ranks each covers."""
     charged = zip(report["sim_calls"], report["engine_launches"], strict=True)
     sim_calls = tuple(dataclasses.replace(call, uses=count) for call, (count, _) in charged)
     label_to_ms = Counter(report["micro_batch_label_to_ms"])
@@ -158,9 +158,11 @@ def mini_batch_chain(report: dict, engine, batch, profile) -> tuple:
     (megatron-core 0.16.1
     training.py:1612-1619). The three mini-batch parts are the engine's launches of their traced
     scopes (`report["mini_batch"]`); a training firing whose report holds no gradient zeroing,
-    gradient sync or optimizer step raises `KeyError`. Host phases are on `train_host`, copies on
-    `train_pcie`, the engine's on its `gpu_set`. An optimizer split between the host and the GPU is
-    refused. Returns `tuple[Phase, ...]`."""
+    gradient sync or optimizer step raises `KeyError`. With pipeline parallelism an engine launch
+    of forward_backward is a whole mini-batch with these three parts in it, so each part's own
+    phase reads 0 s, and `report["parameters"]` are those of the stage with the most. Host phases
+    are on `train_host`, copies on `train_pcie`, the engine's on its `gpu_set`. An optimizer split
+    between the host and the GPU is refused. Returns `tuple[Phase, ...]`."""
     from ultrasim.frontend.host_cost import Phase, Term
 
     fraction = engine.optimizer_offload_fraction
@@ -461,8 +463,8 @@ def sim_config(experiment, profile) -> dict:
 
 
 def calculate_utilization(result: TaskResult, world_size: int, peak_flops_per_s: float) -> dict:
-    """The FLOPs of `result`'s forward and backward passes on `world_size` ranks that each run the
-    traced rank's work, and their fractions of what the ranks' accelerators compute at
+    """The FLOPs of `result`'s forward and backward passes on `world_size` ranks, whose mean work
+    is `result`'s, and their fractions of what the ranks' accelerators compute at
     `peak_flops_per_s` in the result's time, host phases included. A fraction above 1 is a
     calibration defect, reported as it is."""
     hardware_flops = result.rank_hardware_flops * world_size
@@ -477,16 +479,21 @@ def calculate_utilization(result: TaskResult, world_size: int, peak_flops_per_s:
     }
 
 
-def format_operator_section(operator_to_ms: Mapping[str, float]) -> str:
-    """The `breakdown.md` section of the traced rank's operators with the most device time, equal
-    times in name order; a share is of every operator's time, the unlisted ones' included."""
+def format_operator_section(operator_to_ms: Mapping[str, float], has_pipeline_stages: bool) -> str:
+    """The `breakdown.md` section of the operators with the most device time, equal times in name
+    order; a share is of every operator's time, the unlisted ones' included. `operator_to_ms` is
+    the traced rank's, or with `has_pipeline_stages` the sum over one rank of each stage, and the
+    section says which."""
+    covered_ranks = " on the traced rank"
+    if has_pipeline_stages:
+        covered_ranks = ", summed over one rank of each pipeline stage"
     total_ms = sum(operator_to_ms.values())
     rows = sorted(operator_to_ms.items(), key=lambda row: (-row[1], row[0]))[:MAX_OPERATOR_ROWS]
     lines = [
         "",
         "## Operators",
         "",
-        "The five operators with the most device time on the traced rank.",
+        f"The five operators with the most device time{covered_ranks}.",
         "",
         "| operator | device_s | share |",
         "| --- | --- | --- |",
@@ -553,6 +560,9 @@ def run_training(experiment, profile, out: Path, launcher) -> dict:
         results,
         profile.is_calibrated,
         is_non_torch_measured,
-        format_operator_section(train_step.operator_to_ms)
+        format_operator_section(
+            train_step.operator_to_ms,
+            any(len(call.stage_times) > 1 for call in train_step.sim_calls),
+        )
         + format_memory_section(peak_memory, non_torch_bytes),
     )

@@ -9,7 +9,7 @@ import dataclasses
 
 import pytest
 
-from tests.builders import pipeline_stages
+from tests.builders import build_pipeline_stages
 from tests.common import collective_groups, op_graph_records, rank_operations
 from ultrasim.engine.lowering import CollectiveKind, HardwareKind
 from ultrasim.engine.lowering.op_graph import read_op_graph
@@ -79,7 +79,7 @@ def _stage_count(request):
 @pytest.fixture(name="records")
 def _records(stage_count):
     """Tensor parallel 2 and data parallel 2 on each stage."""
-    stages = pipeline_stages(
+    stages = build_pipeline_stages(
         stage_count,
         MICRO_BATCH_COUNT,
         tensor_parallel_size=2,
@@ -194,7 +194,7 @@ def test_spanning_collective_appears_once(stage_count, records):
 
 
 def test_rank_mini_batch_follows_step_order():
-    first, last = pipeline_stages(2, 1)
+    first, last = build_pipeline_stages(2, 1)
     records = build_records((first, last), 1)
 
     def list_steps(rank: int) -> list[str]:
@@ -216,7 +216,7 @@ def test_rank_mini_batch_follows_step_order():
 
 
 def test_events_carry_host_cost():
-    records = build_records(pipeline_stages(2, 1), 1)
+    records = build_records(build_pipeline_stages(2, 1), 1)
 
     name_to_ns = {
         operation.name: operation.compute.duration_ns
@@ -229,7 +229,7 @@ def test_events_carry_host_cost():
 
 
 def test_one_block_equals_trace_graph():
-    (stage,) = pipeline_stages(1, 3, tensor_parallel_size=2, data_parallel_size=2)
+    (stage,) = build_pipeline_stages(1, 3, tensor_parallel_size=2, data_parallel_size=2)
     program = build_program(stage)
 
     records = op_graph_records(build_op_graph([program], 4, EVENT_COST))
@@ -257,7 +257,7 @@ def test_one_block_equals_trace_graph():
 
 
 def test_pipeline_rejects_unpaired_transfer():
-    first, last = pipeline_stages(2, 2)
+    first, last = build_pipeline_stages(2, 2)
     extra = Transfer(is_send=True, peer_stage=1, payload_bytes=BOUNDARY_BYTES)
     first = dataclasses.replace(first, schedule=(*first.schedule, extra))
     with pytest.raises(
@@ -267,8 +267,8 @@ def test_pipeline_rejects_unpaired_transfer():
 
 
 def test_pipeline_rejects_unequal_transfer_bytes():
-    first, _ = pipeline_stages(2, 2, boundary_bytes=4096)
-    _, last = pipeline_stages(2, 2, boundary_bytes=8192)
+    first, _ = build_pipeline_stages(2, 2, boundary_bytes=4096)
+    _, last = build_pipeline_stages(2, 2, boundary_bytes=8192)
     with pytest.raises(
         ValueError, match="transfer 0 from pipeline stage 0 to stage 1 is sent as 4096 bytes"
     ):
@@ -286,7 +286,7 @@ def test_pipeline_rejects_unequal_transfer_bytes():
     ],
 )
 def test_pipeline_rejects_unlike_spanning_launch(changed, message):
-    first, last = pipeline_stages(2, 2)
+    first, last = build_pipeline_stages(2, 2)
     launch, *rest = last.workload.scopes["optimizer_step"].operations
     last = replace_scope(last, "optimizer_step", [dataclasses.replace(launch, **changed), *rest])
     with pytest.raises(ValueError, match=message):
@@ -295,14 +295,14 @@ def test_pipeline_rejects_unlike_spanning_launch(changed, message):
 
 @pytest.mark.parametrize("absent_stage", [0, 1])
 def test_pipeline_rejects_absent_spanning_launch(absent_stage):
-    stages = list(pipeline_stages(2, 2))
+    stages = list(build_pipeline_stages(2, 2))
     stages[absent_stage] = replace_scope(stages[absent_stage], "optimizer_step", [])
     with pytest.raises(ValueError, match="pipeline stage 1 launches"):
         build_records(stages, 1)
 
 
 def test_pipeline_rejects_unlinked_wait():
-    first, last = pipeline_stages(2, 2)
+    first, last = build_pipeline_stages(2, 2)
     unlinked = [tracing.Operation(name="all_reduce_wait", waited_launch_id=5)]
     last = replace_scope(last, "gradient_sync", unlinked)
     with pytest.raises(ValueError, match="pipeline stage 1: .*waits launch id 5"):
