@@ -112,6 +112,22 @@ def test_pipeline_cost_groups_micro_batch_counts(tmp_path):
     assert report["micro_batch_hardware_flops"] == 36_000
 
 
+@pytest.mark.parametrize("option", ["overlap_grad_reduce", "optimizer_cpu_offload"])
+def test_pipeline_cost_rejects_engine_option(tmp_path, monkeypatch, option):
+    """An engine that no experiment's options were checked for."""
+    monkeypatch.setenv("ULTRASIM_CACHE_DIR", str(tmp_path / "cache"))
+    engine = create_engine(tmp_path)
+    option_to_fields = {
+        "overlap_grad_reduce": {"parallelism": {**engine.parallelism, "overlap_grad_reduce": True}},
+        "optimizer_cpu_offload": {"optimizer_offload_fraction": 1.0},
+    }
+    engine = dataclasses.replace(engine, **option_to_fields[option])
+
+    with pytest.raises(NotImplementedError, match=f"{option}.*pipeline_model_parallel_size 2"):
+        engine.cost(Batch(ROWS, (2,), 1), None)
+    assert not (tmp_path / "cache").exists()
+
+
 @pytest.mark.parametrize(
     ("train", "envelopes", "first_issue_ns", "condition"),
     [

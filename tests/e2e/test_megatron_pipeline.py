@@ -3,12 +3,16 @@
 
 """The stages of a tiny dense Megatron model under pipeline parallelism, traced by real Megatron:
 each stage's work on one micro-batch, its order for a whole mini-batch from Megatron's own
-schedule, and the two assembled against a direct trace of the whole mini-batch."""
+schedule, and the two assembled against a direct trace of the whole mini-batch. Then whole
+experiments at each combination of pipeline, tensor and data parallelism: the program each one
+launches, read against counts worked out by hand, and what an experiment is refused for."""
 
+import collections
 import itertools
 import json
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -17,7 +21,11 @@ from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 
 import ultrasim
 from tests.builders import machine_profile_dir, tiny_hf_config, workload_file
+from tests.common import collective_groups, op_graph_records, rank_operations
+from ultrasim.engine.lowering import CollectiveKind
+from ultrasim.engine.simulation.launch_scheduler import start_launch_scheduler
 from ultrasim.experiment import Experiment
+from ultrasim.frontend.api import kernel_config, run_resolved
 from ultrasim.frontend.training.batch import Batch, equal_rows
 from ultrasim.frontend.training.experiment import TrainingFiring
 from ultrasim.frontend.training.megatron.engine import (
@@ -299,48 +307,376 @@ def test_pipeline_trace_rejects_forward_only(tmp_path, monkeypatch):
         build_engine(tmp_path, train=False).trace(ROWS, MICRO_BATCH_COUNT)
 
 
-def test_pipeline_experiment_reports_stages(tmp_path):
-    """Two stages of one rank each, one step of four one-sequence micro-batches."""
-    experiment = Experiment.from_dict(
+class PipelineShape(NamedTuple):
+    """The parallel sizes of an experiment and the micro-batches of its one mini-batch."""
+
+    stage_count: int
+    tensor_parallel_size: int
+    data_parallel_size: int
+    micro_batch_count: int
+
+    @property
+    def world_size(self) -> int:
+        return self.stage_count * self.tensor_parallel_size * self.data_parallel_size
+
+    def get_rank(self, tensor_rank: int, replica: int, stage: int) -> int:
+        """Megatron's rank order `tp-cp-ep-dp-pp`: tensor parallel innermost, the pipeline
+        outermost."""
+        return tensor_rank + self.tensor_parallel_size * (replica + self.data_parallel_size * stage)
+
+    def get_stage(self, rank: int) -> int:
+        return rank // (self.tensor_parallel_size * self.data_parallel_size)
+
+    def list_tensor_groups(self, stage: int) -> list[tuple[int, ...]]:
+        """The tensor-parallel group of each replica of `stage`."""
+        return [
+            tuple(self.get_rank(t, replica, stage) for t in range(self.tensor_parallel_size))
+            for replica in range(self.data_parallel_size)
+        ]
+
+    def list_data_groups(self, stage: int) -> list[tuple[int, ...]]:
+        """The data-parallel group of each tensor-parallel rank of `stage`."""
+        return [
+            tuple(self.get_rank(t, replica, stage) for replica in range(self.data_parallel_size))
+            for t in range(self.tensor_parallel_size)
+        ]
+
+
+EXPERIMENT_LAYER_COUNT = 4
+# two 64-token sequences a micro-batch, 64 hidden units, bf16; sequence parallelism is off
+EXPERIMENT_BOUNDARY_BYTES = 64 * 2 * 64 * 2
+# tensor parallel size -> one rank's elements of the embedding (and of the output layer, its equal)
+# and of a layer: the split matrices, 8,192 + 4,096 + 49,152 whole, and two norms of 64
+TENSOR_PARALLEL_TO_ELEMENTS = {1: (65_536, 61_440 + 128), 2: (32_768, 30_720 + 128)}
+FINAL_NORM_ELEMENTS = 64
+
+
+def build_experiment(
+    directory,
+    shape: PipelineShape,
+    *,
+    family: str = "llama",
+    layer_count: int = EXPERIMENT_LAYER_COUNT,
+    model_fields: dict | None = None,
+    **options,
+) -> Experiment:
+    """One step of a tiny `family` model of `layer_count` layers at `shape`, with `model_fields`
+    written over its config and `options` added; its inputs are written in `directory`."""
+    model = tiny_hf_config(directory, family, layer_count=layer_count)
+    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    (model / "config.json").write_text(
+        json.dumps({**config, **(model_fields or {})}), encoding="utf-8"
+    )
+    sequence_count = 2 * shape.micro_batch_count * shape.data_parallel_size
+    sequences = [{"prompt_length": 64}] * sequence_count
+    return Experiment.from_dict(
         {
-            "model": str(tiny_hf_config(tmp_path, "llama")),
+            "model": str(model),
             "hardware": {
                 "gpu": "H20",
-                "gpus": 2,
+                "gpus": shape.world_size,
                 "machine_profile": str(
-                    machine_profile_dir(tmp_path, gpu_count=2, leaf_switch=True)
+                    machine_profile_dir(directory, gpu_count=shape.world_size, leaf_switch=True)
                 ),
             },
             "training": {
                 "engine": "megatron",
                 "options": {
-                    "tensor_model_parallel_size": 1,
-                    "pipeline_model_parallel_size": 2,
-                    "global_batch_size": MICRO_BATCH_COUNT,
-                    "micro_batch_size": 1,
+                    "tensor_model_parallel_size": shape.tensor_parallel_size,
+                    "pipeline_model_parallel_size": shape.stage_count,
+                    "global_batch_size": sequence_count,
+                    "micro_batch_size": 2,
+                    **options,
                 },
-                "gpus": [0, 1],
+                "gpus": list(range(shape.world_size)),
             },
-            "workload": {
-                "file": str(
-                    workload_file(
-                        tmp_path, [{"sequences": [{"prompt_length": 64}] * MICRO_BATCH_COUNT}]
-                    )
-                )
-            },
+            "workload": {"file": str(workload_file(directory, [{"sequences": sequences}]))},
         }
     )
 
+
+class KeepingLauncher:
+    """A launcher that keeps each workload it hands to `launcher`."""
+
+    def __init__(self, launcher):
+        self.launcher = launcher
+        self.workloads = []
+
+    def submit(self, workload, config, figures: dict, trace_s: float = 0.0):
+        self.workloads.append(workload)
+        return self.launcher.submit(workload, config, figures, trace_s)
+
+
+class PipelineRun(NamedTuple):
+    """A finished experiment: its output directory and the records of each program it launched."""
+
+    shape: PipelineShape
+    out: Path
+    programs: list[list]
+
+    @property
+    def records(self) -> list:
+        (records,) = self.programs
+        return records
+
+    def list_entries(self, entry: str) -> list:
+        """The records' `message` or `collective` entries, in index order."""
+        return [
+            getattr(record, entry) for record in self.records if record.WhichOneof("entry") == entry
+        ]
+
+    def list_collectives(self) -> list[tuple[tuple[int, ...], object]]:
+        """Each collective call with its ranks, in index order."""
+        groups = [tuple(group) for group in collective_groups(self.records)]
+        return list(zip(groups, self.list_entries("collective"), strict=True))
+
+
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(PipelineShape(2, 1, 1, 2), id="pp2"),
+        pytest.param(PipelineShape(4, 1, 1, 4), id="pp4"),
+        pytest.param(PipelineShape(2, 2, 1, 2), id="pp2_tp2"),
+        pytest.param(PipelineShape(2, 1, 2, 2), id="pp2_dp2"),
+        pytest.param(PipelineShape(2, 2, 2, 2), id="pp2_tp2_dp2"),
+        # more micro-batches than a pipeline of two stages and one more has in flight
+        pytest.param(PipelineShape(2, 1, 1, 5), id="pp2_five_micro_batches"),
+    ],
+)
+def pipeline_run(request, tmp_path_factory) -> PipelineRun:
+    """The experiment run as `ultrasim.simulate` runs it, on a launcher that keeps its programs."""
+    directory = tmp_path_factory.mktemp("pipeline_run")
+    experiment = build_experiment(directory, request.param)
+    out = directory / "out"
+    out.mkdir()
+    with start_launch_scheduler([kernel_config(experiment)], 1) as scheduler:
+        launcher = KeepingLauncher(scheduler)
+        run_resolved(experiment, out, launcher)
+    programs = [op_graph_records(workload) for workload in launcher.workloads]
+    return PipelineRun(request.param, out, programs)
+
+
+def read_metrics(out) -> dict:
+    return json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+
+
+def read_stage_rows(out) -> list[list[float]]:
+    """The three times of each stage row of `breakdown.md`, whose stages count from 0."""
+    breakdown = (out / "breakdown.md").read_text(encoding="utf-8")
+    section = breakdown.split("## Pipeline stages")[1].split("## Operators")[0]
+    rows = re.findall(r"^\| (\d+) \|(.*)\|$", section, flags=re.MULTILINE)
+    assert [int(stage) for stage, _ in rows] == list(range(len(rows)))
+    return [[float(cell) for cell in cells.split("|")] for _, cells in rows]
+
+
+def test_pipeline_run_reports_each_stage(pipeline_run):
+    assert read_metrics(pipeline_run.out)["train_step_s"] > 0
+    # the whole mini-batch is one program
+    assert len(pipeline_run.programs) == 1
+
+    rows = read_stage_rows(pipeline_run.out)
+    assert len(rows) == pipeline_run.shape.stage_count
+    assert all(len(row) == 3 and min(row) >= 0 for row in rows)
+    # each stage's times split the one finish, each printed to 0.1 ms
+    assert max(map(sum, rows)) - min(map(sum, rows)) < 4e-4
+
+
+def test_pipeline_run_messages_hold_boundary(pipeline_run):
+    stage_count, tensor_parallel_size, data_parallel_size, micro_batch_count = pipeline_run.shape
+    messages = pipeline_run.list_entries("message")
+
+    boundary_count = 2 * (stage_count - 1) * micro_batch_count
+    assert len(messages) == boundary_count * data_parallel_size * tensor_parallel_size
+    assert {message.bytes for message in messages} == {EXPERIMENT_BOUNDARY_BYTES}
+
+
+def test_pipeline_run_messages_link_neighbours(pipeline_run):
+    shape = pipeline_run.shape
+    expected = collections.Counter()
+    for tensor_rank in range(shape.tensor_parallel_size):
+        for replica in range(shape.data_parallel_size):
+            for stage in range(shape.stage_count - 1):
+                lower = shape.get_rank(tensor_rank, replica, stage)
+                upper = shape.get_rank(tensor_rank, replica, stage + 1)
+                expected[lower, upper] = expected[upper, lower] = shape.micro_batch_count
+    messages = pipeline_run.list_entries("message")
+    pairs = [(message.source, message.destination) for message in messages]
+    assert collections.Counter(pairs) == expected
+
+    sent = []
+    received = []
+    stage_to_source_stages = collections.defaultdict(set)
+    for rank in range(shape.world_size):
+        for operation in rank_operations(pipeline_run.records, rank):
+            action = operation.WhichOneof("action")
+            if action == "send":
+                sent.append(operation.send.message)
+                assert messages[operation.send.message].source == rank
+            elif action == "receive":
+                received.append(operation.receive)
+                message = messages[operation.receive]
+                assert message.destination == rank
+                stage_to_source_stages[shape.get_stage(rank)].add(shape.get_stage(message.source))
+    # each message is sent once and received once
+    assert sorted(sent) == sorted(received) == list(range(len(messages)))
+    # no backward tensor reaches the last stage, and no forward one stage 0
+    assert stage_to_source_stages[shape.stage_count - 1] == {shape.stage_count - 2}
+    assert stage_to_source_stages[0] == {1}
+
+
+def test_pipeline_run_tensor_collectives_stay(pipeline_run):
+    shape = pipeline_run.shape
+    stages = range(shape.stage_count)
+    data_groups = {group for stage in stages for group in shape.list_data_groups(stage)}
+    world = tuple(range(shape.world_size))
+    group_to_hidden_count = collections.Counter()
+    for group, collective in pipeline_run.list_collectives():
+        if group != world and group not in data_groups:
+            group_to_hidden_count[group] += collective.bytes == EXPERIMENT_BOUNDARY_BYTES
+
+    expected = {}
+    if shape.tensor_parallel_size > 1:
+        for stage in stages:
+            # a layer reduces the hidden state after its attention and its MLP, and the gradient
+            # before each; so do the embedding's forward pass and the output layer's backward pass
+            count = 4 * EXPERIMENT_LAYER_COUNT // shape.stage_count
+            count += (stage == 0) + (stage == shape.stage_count - 1)
+            for group in shape.list_tensor_groups(stage):
+                expected[group] = count * shape.micro_batch_count
+    assert group_to_hidden_count == expected
+
+
+def test_pipeline_run_gradient_sync_bytes(pipeline_run):
+    shape = pipeline_run.shape
+    embedding, layer = TENSOR_PARALLEL_TO_ELEMENTS[shape.tensor_parallel_size]
+    expected = {}
+    for stage in range(shape.stage_count):
+        elements = EXPERIMENT_LAYER_COUNT // shape.stage_count * layer
+        if stage == 0:
+            elements += embedding
+        if stage == shape.stage_count - 1:
+            elements += FINAL_NORM_ELEMENTS + embedding
+        # Megatron ends its gradient buffer at a multiple of 128 elements; the gradients are bf16
+        buffer_bytes = -(-elements // 128) * 128 * 2
+        if shape.data_parallel_size > 1:
+            for group in shape.list_data_groups(stage):
+                expected[group] = [buffer_bytes]
+
+    group_to_synced_bytes = collections.defaultdict(list)
+    for group, collective in pipeline_run.list_collectives():
+        if collective.kind == CollectiveKind.REDUCE_SCATTER:
+            group_to_synced_bytes[group].append(collective.bytes)
+    assert group_to_synced_bytes == expected
+
+
+def test_pipeline_run_spanning_collective_once(pipeline_run):
+    shape = pipeline_run.shape
+    spanning = [
+        (index, group, collective)
+        for index, (group, collective) in enumerate(pipeline_run.list_collectives())
+        if len({shape.get_stage(rank) for rank in group}) > 1
+    ]
+
+    ((spanning_index, group, collective),) = spanning
+    assert group == tuple(range(shape.world_size))
+    # the squared gradient norm, one fp32 number
+    assert (collective.kind, collective.bytes) == (CollectiveKind.ALL_REDUCE, 4)
+    for rank in group:
+        launched = [
+            operation.collective
+            for operation in rank_operations(pipeline_run.records, rank)
+            if operation.WhichOneof("action") == "collective"
+        ]
+        assert launched.count(spanning_index) == 1
+
+
+def test_pipeline_experiment_writes_memory(tmp_path):
+    """Through the public entry, on its own launcher."""
+    experiment = build_experiment(tmp_path, PipelineShape(2, 1, 1, 2))
+
     ultrasim.simulate(experiment, out=tmp_path / "out")
 
-    metrics = json.loads((tmp_path / "out" / "metrics.json").read_text(encoding="utf-8"))
+    metrics = read_metrics(tmp_path / "out")
     assert metrics["train_step_s"] > 0
+    assert len(read_stage_rows(tmp_path / "out")) == 2
+    assert metrics["memory_fit"] == "ok"
+    holder_to_bytes = metrics["holder_to_peak_bytes"]
+    assert set(holder_to_bytes) >= {"parameters", "gradients", "optimizer_state", "activations"}
     breakdown = (tmp_path / "out" / "breakdown.md").read_text(encoding="utf-8")
-    stage_section = breakdown.split("## Pipeline stages")[1].split("## Operators")[0]
-    stage_rows = re.findall(r"^\| (\d+) \|(.*)\|$", stage_section, flags=re.MULTILINE)
-    assert [stage for stage, _ in stage_rows] == ["0", "1"]
-    for _, cells in stage_rows:
-        assert all(float(cell) >= 0 for cell in cells.split("|"))
+    memory_table = breakdown.split("| memory holder | GiB |")[1]
+    holders = re.findall(r"^\| (\w+) \| [\d.]+ \|$", memory_table, flags=re.MULTILINE)
+    assert holders == [*holder_to_bytes, "non_torch"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error", "message"),
+    [
+        pytest.param(
+            {"virtual_pipeline_model_parallel_size": 2},
+            NotImplementedError,
+            "virtual_pipeline_model_parallel_size 2 .*only the 1F1B schedule",
+            id="virtual_stages",
+        ),
+        pytest.param(
+            {"expert_model_parallel_size": 2},
+            NotImplementedError,
+            "expert_model_parallel_size 2",
+            id="expert_parallel",
+        ),
+        pytest.param(
+            {"family": "qwen3_moe"}, NotImplementedError, "model of 4 MoE layers", id="moe_model"
+        ),
+        pytest.param(
+            {"overlap_grad_reduce": True},
+            NotImplementedError,
+            "overlap_grad_reduce True",
+            id="overlap",
+        ),
+        pytest.param(
+            {"optimizer_cpu_offload": True},
+            NotImplementedError,
+            "optimizer_cpu_offload True",
+            id="offload",
+        ),
+        pytest.param(
+            {"layer_count": 3}, NotImplementedError, "the model's 3 layers", id="uneven_layers"
+        ),
+        pytest.param(
+            {"model_fields": {"tie_word_embeddings": True}},
+            ValueError,
+            "tied embeddings",
+            id="tied_embeddings",
+        ),
+    ],
+)
+def test_pipeline_experiment_rejects_unmodelled(tmp_path, monkeypatch, changes, error, message):
+    monkeypatch.setenv("ULTRASIM_CACHE_DIR", str(tmp_path / "cache"))
+    experiment = build_experiment(tmp_path, PipelineShape(2, 1, 1, 2), **changes)
+    (tmp_path / "out").mkdir()
+
+    with pytest.raises(error, match=message) as raised:
+        run_resolved(experiment, tmp_path / "out", None)
+    assert "pipeline_model_parallel_size 2" in str(raised.value)
+    assert not (tmp_path / "cache" / "traces").exists()
+
+
+@pytest.mark.parametrize(
+    ("train", "envelopes", "first_issue_ns", "condition"),
+    [
+        pytest.param(False, (), None, "forward-only pass", id="forward_only"),
+        pytest.param(True, (ROWS, ROWS), None, "Batch.envelopes", id="envelopes"),
+        pytest.param(True, (), {"micro_batch": [1]}, "first_issue_ns", id="first_issue"),
+    ],
+)
+def test_pipeline_firing_rejects_unmodelled(
+    tmp_path, monkeypatch, train, envelopes, first_issue_ns, condition
+):
+    monkeypatch.setenv("ULTRASIM_CACHE_DIR", str(tmp_path / "cache"))
+    batch = Batch(ROWS, (MICRO_BATCH_COUNT,), 2, envelopes)
+
+    with pytest.raises(NotImplementedError, match=f"{condition}.*pipeline_model_parallel_size 2"):
+        build_engine(tmp_path, train=train).cost(batch, None, first_issue_ns)
+    assert not (tmp_path / "cache" / "traces").exists()
 
 
 def test_calibration_calls_reject_pipeline(tmp_path):

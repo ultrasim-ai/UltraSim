@@ -307,6 +307,17 @@ class MegatronEngine:
                 f"a first launch's extra host issue (first_issue_ns) at {pipeline}: a mini-batch "
                 f"is one program, whose first micro-batch is not launched apart"
             )
+        if self.parallelism.get("overlap_grad_reduce", False):
+            raise NotImplementedError(
+                f"overlap_grad_reduce at {pipeline}: every micro-batch of a stage is a copy of "
+                f"one, and with the option the closing one differs"
+            )
+        if self.optimizer_offload_fraction > 0:
+            raise NotImplementedError(
+                f"optimizer_cpu_offload (optimizer_offload_fraction "
+                f"{self.optimizer_offload_fraction}) at {pipeline}: the host's phases run between "
+                f"the gradient sync and the optimizer step, which are one program"
+            )
 
     def cost(
         self,
@@ -321,8 +332,8 @@ class MegatronEngine:
         `costs` is one engine's. Each group's thread launches in a copy of the caller's
         `contextvars` context. Returns the merged report (`merged_reports`). At pipeline
         parallel > 1 a group is the mini-batches of one micro-batch count, since each count has a
-        schedule of its own; a forward-only pass, packed micro-batches and `first_issue_ns` are
-        refused there before any trace."""
+        schedule of its own; a forward-only pass, packed micro-batches, `first_issue_ns`,
+        `overlap_grad_reduce` and an offloaded optimizer are refused there before any trace."""
         groups = batch.groups()
         pipeline_parallel = self.parallelism.get("pipeline_parallel", 1)
         if pipeline_parallel > 1:
