@@ -41,3 +41,29 @@ def test_toy_layer_model_traces(group, collective_count):
         "Sequential.0.linear",
         "Sequential.1.linear",
     }
+
+
+def test_stage_schedule_follows_1f1b():
+    """The middle of three stages on three micro-batches, its events written out by hand: F and B
+    a pass, `>` and `<` a send and a receive with the peer stage, w a wait and d a drain."""
+    from ultrasim.frontend.training import pipeline
+
+    def format_event(event) -> str:
+        if isinstance(event, pipeline.PassStart):
+            return "B" if event.is_backward else "F"
+        if isinstance(event, pipeline.Transfer):
+            return f"{'>' if event.is_send else '<'}{event.peer_stage}"
+        return "w" if isinstance(event, pipeline.TransferWait) else "d"
+
+    schedule = builders.stage_schedule(1, 3, 3, 4096)
+
+    assert " ".join(format_event(event) for event in schedule) == (
+        "<0 w d F >2 w d "
+        "<0 w d F >2 <2 w w d B >0 <0 w w d "
+        "F >2 <2 w w d B >0 w d "
+        "<2 w d B >0 w d"
+    )
+    waited = [event.transfer for event in schedule if isinstance(event, pipeline.TransferWait)]
+    assert waited == [
+        index for index, event in enumerate(schedule) if isinstance(event, pipeline.Transfer)
+    ]

@@ -16,6 +16,7 @@ from ultrasim.frontend.training.batch import Batch, equal_rows
 from ultrasim.frontend.training.experiment import (
     busiest_server_ranks,
     calculate_utilization,
+    check_pipeline_options,
     format_operator_section,
     mini_batch_chain,
     option,
@@ -42,6 +43,59 @@ def test_training_option_default_and_declared():
         option({}, "micro_batch_size", fields)
     assert option({"micro_batch_size": 2}, "micro_batch_size", fields) == 2
     assert option({}, "x", fields) == 7
+
+
+# megatron-core's fields that a pipeline's options are read from, at its defaults
+pipeline_fields = {
+    field.name: field
+    for field in dataclasses.fields(
+        dataclasses.make_dataclass(
+            "PipelineFields",
+            [
+                ("virtual_pipeline_model_parallel_size", int | None, None),
+                ("expert_model_parallel_size", int, 1),
+                ("overlap_grad_reduce", bool, False),
+                ("optimizer_cpu_offload", bool, False),
+            ],
+        )
+    )
+}
+
+
+@pytest.mark.parametrize(
+    ("options", "layer_count", "expert_layer_count", "message"),
+    [
+        pytest.param(
+            {"virtual_pipeline_model_parallel_size": 2},
+            *(8, 0),
+            "virtual_pipeline_model_parallel_size 2 .*only the 1F1B schedule",
+            id="virtual_stages",
+        ),
+        pytest.param(
+            {"expert_model_parallel_size": 4},
+            *(8, 0),
+            "expert_model_parallel_size 4",
+            id="expert_parallel",
+        ),
+        pytest.param({}, 8, 6, "model of 6 MoE layers", id="moe_model"),
+        pytest.param({"overlap_grad_reduce": True}, 8, 0, "overlap_grad_reduce True", id="overlap"),
+        pytest.param(
+            {"optimizer_cpu_offload": True}, 8, 0, "optimizer_cpu_offload True", id="offload"
+        ),
+        pytest.param({}, 7, 0, "does not divide the model's 7 layers", id="uneven_layers"),
+    ],
+)
+def test_pipeline_options_reject_unmodelled(options, layer_count, expert_layer_count, message):
+    with pytest.raises(NotImplementedError, match=message) as error:
+        check_pipeline_options(options, pipeline_fields, 2, layer_count, expert_layer_count)
+    assert "training.options.pipeline_model_parallel_size 2" in str(error.value)
+    # without a pipeline each is another path's to accept
+    check_pipeline_options(options, pipeline_fields, 1, layer_count, expert_layer_count)
+
+
+def test_pipeline_options_accept_dense_model():
+    options = {"virtual_pipeline_model_parallel_size": 1}
+    check_pipeline_options(options, pipeline_fields, 4, 8, 0)
 
 
 def test_busiest_server_ranks_two_servers(tmp_path):

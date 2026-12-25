@@ -35,7 +35,7 @@ from .megatron.engine import (
     offloaded_step_term,
     optimizer_shard,
 )
-from .megatron.model import megatron_overrides
+from .megatron.model import megatron_overrides, megatron_provider, moe_layer_count
 
 training_mode = "kernel_only"
 firings = {"train_step": True}  # firing → whether it trains
@@ -295,6 +295,51 @@ def optimizer_placement(options: dict, fields: dict) -> tuple[float, bool]:
     return offload_fraction, is_precision_aware
 
 
+def check_pipeline_options(
+    options: dict,
+    fields: dict,
+    pipeline_parallel_size: int,
+    layer_count: int,
+    expert_layer_count: int,
+) -> None:
+    """Refuse what the time model does not carry with `pipeline_model_parallel_size` above 1, for a
+    model of `layer_count` layers, `expert_layer_count` of them MoE layers: Megatron's 1F1B schedule
+    of a dense model is simulated, without virtual stages and with as many layers on each stage."""
+    if pipeline_parallel_size == 1:
+        return
+    pipeline = f"training.options.pipeline_model_parallel_size {pipeline_parallel_size}"
+    virtual_stage_count = option(options, "virtual_pipeline_model_parallel_size", fields)
+    if virtual_stage_count is not None and virtual_stage_count > 1:
+        raise NotImplementedError(
+            f"training.options.virtual_pipeline_model_parallel_size {virtual_stage_count} with "
+            f"{pipeline}: only the 1F1B schedule without virtual stages is modelled"
+        )
+    expert_parallel_size = option(options, "expert_model_parallel_size", fields)
+    if expert_parallel_size > 1:
+        raise NotImplementedError(
+            f"training.options.expert_model_parallel_size {expert_parallel_size} with {pipeline}: "
+            f"expert parallelism is not modelled across pipeline stages"
+        )
+    if expert_layer_count:
+        raise NotImplementedError(
+            f"a model of {expert_layer_count} MoE layers with {pipeline}: only a dense model is "
+            f"modelled across pipeline stages"
+        )
+    for name in ("overlap_grad_reduce", "optimizer_cpu_offload"):
+        value = option(options, name, fields)
+        if value:
+            raise NotImplementedError(
+                f"training.options.{name} {value} with {pipeline}: the option is not modelled "
+                f"across pipeline stages"
+            )
+    if layer_count % pipeline_parallel_size:
+        raise NotImplementedError(
+            f"{pipeline} does not divide the model's {layer_count} layers "
+            f"(training.options.num_layers, else the model's own count): an uneven split is not "
+            f"modelled"
+        )
+
+
 def training_firing(
     experiment,
     config: Path,
@@ -365,6 +410,13 @@ def training_firing(
         )
     micro_batches = rank_sequences // sequences
     hf_config = json.loads(model_config(experiment.model).read_text(encoding="utf-8"))
+    if pipeline_parallel > 1:
+        layer_count = options.get("num_layers")
+        if layer_count is None:
+            layer_count = megatron_provider({"config": hf_config}).num_layers
+        check_pipeline_options(
+            options, fields, pipeline_parallel, layer_count, moe_layer_count(hf_config)
+        )
     parallelism = build_megatron_parallelism(
         tensor_parallel_size=tensor_parallel,
         pipeline_parallel_size=pipeline_parallel,

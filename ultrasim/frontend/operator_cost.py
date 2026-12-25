@@ -139,6 +139,23 @@ def cost(
     )
 
 
+def price_transfer_ns(host, is_send: bool) -> int:
+    """The host's ns to issue one point-to-point send or receive on the host profile `host` (None:
+    no host issue), as the CUDA term `nccl_enqueue`. No framework operator issues a transfer, so it
+    has no framework time."""
+    if host is None:
+        return 0
+    return round(_HostCharge(host).cuda_unit("nccl_enqueue", "send" if is_send else "recv"))
+
+
+def price_drain_ns(host) -> int:
+    """The host's ns to wait for the whole device (`torch.cuda.synchronize`) on the host profile
+    `host` (None: no host issue), once the device is idle."""
+    if host is None:
+        return 0
+    return round(_HostCharge(host).cuda_unit("sync", "device"))
+
+
 def framework_issue_ns(operations, host) -> list[int]:
     """Each operation's framework time on the host profile `host`, one entry an operation: the host
     time an eager training step spends between its operations' call rows (Megatron's modules and

@@ -15,7 +15,9 @@ import torch
 from megatron.core.pipeline_parallel import schedules
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 
-from tests.builders import tiny_hf_config
+import ultrasim
+from tests.builders import machine_profile_dir, tiny_hf_config, workload_file
+from ultrasim.experiment import Experiment
 from ultrasim.frontend.training.batch import Batch, equal_rows
 from ultrasim.frontend.training.experiment import TrainingFiring
 from ultrasim.frontend.training.megatron.engine import (
@@ -297,11 +299,48 @@ def test_pipeline_trace_rejects_forward_only(tmp_path, monkeypatch):
         build_engine(tmp_path, train=False).trace(ROWS, MICRO_BATCH_COUNT)
 
 
-def test_pipeline_cost_rejects_before_trace(tmp_path, monkeypatch):
-    monkeypatch.setenv("ULTRASIM_CACHE_DIR", str(tmp_path / "cache"))
-    with pytest.raises(NotImplementedError, match="pipeline_model_parallel_size 2"):
-        build_engine(tmp_path).cost(Batch(ROWS, (MICRO_BATCH_COUNT,), 2), None)
-    assert not (tmp_path / "cache").exists()
+def test_pipeline_experiment_reports_stages(tmp_path):
+    """Two stages of one rank each, one step of four one-sequence micro-batches."""
+    experiment = Experiment.from_dict(
+        {
+            "model": str(tiny_hf_config(tmp_path, "llama")),
+            "hardware": {
+                "gpu": "H20",
+                "gpus": 2,
+                "machine_profile": str(
+                    machine_profile_dir(tmp_path, gpu_count=2, leaf_switch=True)
+                ),
+            },
+            "training": {
+                "engine": "megatron",
+                "options": {
+                    "tensor_model_parallel_size": 1,
+                    "pipeline_model_parallel_size": 2,
+                    "global_batch_size": MICRO_BATCH_COUNT,
+                    "micro_batch_size": 1,
+                },
+                "gpus": [0, 1],
+            },
+            "workload": {
+                "file": str(
+                    workload_file(
+                        tmp_path, [{"sequences": [{"prompt_length": 64}] * MICRO_BATCH_COUNT}]
+                    )
+                )
+            },
+        }
+    )
+
+    ultrasim.simulate(experiment, out=tmp_path / "out")
+
+    metrics = json.loads((tmp_path / "out" / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["train_step_s"] > 0
+    breakdown = (tmp_path / "out" / "breakdown.md").read_text(encoding="utf-8")
+    stage_section = breakdown.split("## Pipeline stages")[1].split("## Operators")[0]
+    stage_rows = re.findall(r"^\| (\d+) \|(.*)\|$", stage_section, flags=re.MULTILINE)
+    assert [stage for stage, _ in stage_rows] == ["0", "1"]
+    for _, cells in stage_rows:
+        assert all(float(cell) >= 0 for cell in cells.split("|"))
 
 
 def test_calibration_calls_reject_pipeline(tmp_path):
