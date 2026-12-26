@@ -623,6 +623,32 @@ def test_pipeline_run_spanning_collective_once(pipeline_run):
         assert launched.count(spanning_index) == 1
 
 
+@pytest.mark.parametrize(
+    ("stage_count", "tensor_parallel_size", "data_parallel_size"),
+    [pytest.param(2, 1, 1, id="pp2"), pytest.param(4, 2, 2, id="pp4_tp2_dp2")],
+)
+def test_pipeline_step_grows_by_one_micro_batch(
+    tmp_path, stage_count, tensor_parallel_size, data_parallel_size
+):
+    """A micro-batch more than the stages hold in flight repeats the passes and the transfers of
+    the one before it, so each adds the same time to the step and to a stage's compute."""
+    step_ns = []
+    compute_ns = []
+    for micro_batch_count in range(stage_count + 1, stage_count + 4):
+        directory = tmp_path / str(micro_batch_count)
+        directory.mkdir()
+        shape = PipelineShape(
+            stage_count, tensor_parallel_size, data_parallel_size, micro_batch_count
+        )
+        ultrasim.simulate(build_experiment(directory, shape), out=directory / "out")
+        metrics = read_metrics(directory / "out")
+        step_ns.append(round(metrics["train_step_s"] * 1e9))
+        compute_ns.append(round(metrics["firings"]["train_step"]["compute_s"] * 1e9))
+
+    assert step_ns[2] - step_ns[1] == step_ns[1] - step_ns[0] > 0
+    assert compute_ns[2] - compute_ns[1] == compute_ns[1] - compute_ns[0] > 0
+
+
 def test_pipeline_experiment_writes_memory(tmp_path):
     """Through the public entry, on its own launcher."""
     experiment = build_experiment(tmp_path, PipelineShape(2, 1, 1, 2))
