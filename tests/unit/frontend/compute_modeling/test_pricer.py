@@ -160,8 +160,6 @@ def test_pricer_receives_each_priced_operation(machine):
 
     trace_reduced_linear(machine, pricer)
 
-    # the block's own input, then the model's; neither the contiguous copy nor the all-reduce and
-    # its wait
     assert [operation.name for operation in pricer.operations] == [
         "randn.default",
         "addmm.default",
@@ -224,7 +222,6 @@ def test_pricer_keeps_host_and_memory(machine):
     assert priced.memory == default.memory
     assert priced.memory_section == default.memory_section
     assert priced.pricing["calibrated"] == default.pricing["calibrated"]
-    # the GPU pricing estimates the three priced op calls; a caller's pricer leaves it unasked
     assert default.pricing["unmeasured_points"] - priced.pricing["unmeasured_points"] == 3
     assert default.pricing["label_to_time_fraction"] == {"fallback_efficiency": 1.0}
 
