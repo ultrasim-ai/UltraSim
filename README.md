@@ -309,6 +309,7 @@ the end-to-end time of a Megatron training step. Tracing and lowering take the r
 - [Output](docs/output.md): the output files and the metrics.
 - [Calibration](docs/calibration.md): how to measure your own machine.
 - [Python API](docs/python.md): how to simulate from Python.
+- [PLENA](docs/plena.md): how to time a model with PLENA's performance model.
 - [Migration](docs/migration.md): how to move from SimAI, ASTRA-sim or another Chakra tool.
 - [Contributing](CONTRIBUTING.md): how to build, test and send a change.
 

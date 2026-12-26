@@ -23,7 +23,7 @@ class PlenaPricer:
     """A `Pricer` of PLENA, an accelerator for language-model inference. It prices each forward
     operation alone, from its name and shapes: every time above 0 is the result of a `PerfModel`
     method or a term copied from one. An operation PLENA has no term for, and every backward
-    operation, takes 0 and is counted.
+    operation, takes 0 and is counted. `docs/plena.md` holds the table of the priced operations.
 
     `hardware_config` is PLENA's hardware sizes and latency settings, the copied
     `plena_settings.toml` when None; `load_hardware_config_from_toml` builds another. The
