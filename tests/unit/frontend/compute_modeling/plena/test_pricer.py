@@ -92,6 +92,10 @@ def build_perf_model() -> PerfModel:
         pytest.param(
             build_attention((2, 16, 1, 128), (2, 16, 512, 128)), 8_608, id="attention_decode"
         ),
+        # one query token against one key is prefill: (133 + 7 + 132 + 6) x 16 heads x 2
+        pytest.param(
+            build_attention((2, 16, 1, 128), (2, 16, 1, 128)), 8_896, id="attention_one_token"
+        ),
         # 4 vectors x 6 x 1024 rows
         pytest.param(
             build_operation(
@@ -103,6 +107,12 @@ def build_perf_model() -> PerfModel:
         # 16 vectors x 6 x 2 rows
         pytest.param(
             build_operation("_softmax.default", build_tensor(2, 32000), 1, False), 192, id="softmax"
+        ),
+        # the same along the first dimension
+        pytest.param(
+            build_operation("_softmax.default", build_tensor(32000, 2), 0, False),
+            192,
+            id="softmax_first_dimension",
         ),
         # 3 setup cycles + 1024 rows
         pytest.param(
@@ -227,3 +237,9 @@ def test_silu_matches_feed_forward():
 def test_plena_pricer_rejects_frequency(frequency_hz):
     with pytest.raises(ValueError, match="frequency_hz"):
         PlenaPricer(frequency_hz=frequency_hz)
+
+
+def test_plena_pricer_rejects_head_size_above_matrix_length():
+    hardware_config = read_copied_config().model_copy(update={"HLEN": 4096})
+    with pytest.raises(ValueError, match="HLEN"):
+        PlenaPricer(hardware_config=hardware_config)

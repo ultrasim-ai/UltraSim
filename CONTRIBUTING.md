@@ -52,7 +52,7 @@ python -m ultrasim.build --config <config.json>
 ## Tests
 
 ```bash
-python -m pytest -m cpu_only tests/unit -q                # needs no GPU
+python -m pytest -m cpu_only tests/unit -q                # needs no GPU; needs "pydantic>=2,<3"
 python -m pytest tests/unit tests/e2e -q                  # everything, on a GPU in the full image
 ```
 

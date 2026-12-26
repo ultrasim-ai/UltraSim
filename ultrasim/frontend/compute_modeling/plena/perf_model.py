@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 AICrossSim
 # SPDX-FileCopyrightText: Copyright (c) 2026 UltraSim Team
 # SPDX-License-Identifier: Apache-2.0
+#
+# Modified by the UltraSim Team from PLENA's analytic_models/performance/perf_model.py; the
+# repository's NOTICE lists the changes.
 
 """
 PLENA Hardware Performance Model.

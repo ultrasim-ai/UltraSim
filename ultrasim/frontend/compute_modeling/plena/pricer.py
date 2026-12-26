@@ -27,7 +27,8 @@ class PlenaPricer:
 
     `hardware_config` is PLENA's hardware sizes and latency settings, the copied
     `plena_settings.toml` when None; `load_hardware_config_from_toml` builds another. The
-    instruction latencies always come from the copied `customISA_lib.json`. `frequency_hz` is the
+    instruction latencies always come from the copied `customISA_lib.json`. A config whose `HLEN` is
+    above its `MLEN` raises `ValueError`. `frequency_hz` is the
     clock frequency that turns cycles into time; a value of 0 or less raises `ValueError`.
 
     Three counters are totals since the pricer was built, so a pricer that serves several traces
@@ -47,6 +48,11 @@ class PlenaPricer:
         if hardware_config is None:
             hardware_config = load_hardware_config_from_toml(
                 str(plena_directory / "plena_settings.toml")
+            )
+        if hardware_config.HLEN > hardware_config.MLEN:
+            raise ValueError(
+                f"hardware_config has HLEN {hardware_config.HLEN} above MLEN "
+                f"{hardware_config.MLEN}; PLENA's attention fits whole heads in one matrix unit"
             )
         self.perf_model = PerfModel(hardware_config, str(plena_directory / "customISA_lib.json"))
         self.frequency_hz = frequency_hz
@@ -84,12 +90,14 @@ def _get_shape(operation, position: int) -> tuple[int, ...] | None:
     return None if shape is None else tuple(shape)
 
 
-def _calculate_product_term(perf_model: PerfModel, rows: int, inner: int, columns: int) -> int:
+def _calculate_product_term(
+    perf_model: PerfModel, row_count: int, inner: int, column_count: int
+) -> int:
     """The matrix product term of `PerfModel.lm_head_full_seq`, without its setup cycles."""
     return (
-        math.ceil(rows / perf_model.blen)
+        math.ceil(row_count / perf_model.blen)
         * math.ceil(inner / perf_model.mlen)
-        * math.ceil(columns / perf_model.blen)
+        * math.ceil(column_count / perf_model.blen)
         * perf_model.instr["M_MM"]
     )
 
@@ -114,26 +122,26 @@ def _calculate_batched_product_cycles(perf_model: PerfModel, operation) -> int |
     left, right = _get_shape(operation, 0), _get_shape(operation, 1)
     if left is None or right is None or len(left) != 3 or len(right) != 3:
         return None
-    batch, rows, inner = left
+    batch, row_count, inner = left
     if right[:2] != (batch, inner):
         return None
-    return batch * _calculate_product_term(perf_model, rows, inner, right[2])
+    return batch * _calculate_product_term(perf_model, row_count, inner, right[2])
 
 
 def _calculate_attention_cycles(perf_model: PerfModel, operation) -> int | None:
     query, key = _get_shape(operation, 0), _get_shape(operation, 1)
     if query is None or key is None or len(query) != 4 or len(key) != 4:
         return None
-    batch, query_heads, query_tokens, head_dim = query
-    key_batch, key_heads, key_tokens, key_head_dim = key
+    batch, query_head_count, query_tokens, head_dim = query
+    key_batch, key_head_count, key_tokens, key_head_dim = key
     if (key_batch, key_head_dim) != (batch, head_dim):
         return None
-    if key_heads == 0 or query_heads % key_heads:
+    if key_head_count == 0 or query_head_count % key_head_count:
         return None
     # one new token against stored keys
     mode = "decode" if query_tokens == 1 and key_tokens > 1 else "prefill"
     return perf_model.flash_attention(
-        query_heads, key_heads, head_dim, query_tokens, key_tokens, batch, mode
+        query_head_count, key_head_count, head_dim, query_tokens, key_tokens, batch, mode
     )
 
 
@@ -141,9 +149,9 @@ def _calculate_silu_cycles(perf_model: PerfModel, operation) -> int | None:
     """The SiLU term of `PerfModel.feed_forward`."""
     if not operation.output_shapes or not operation.output_shapes[0]:
         return None
-    *row_sizes, columns = operation.output_shapes[0]
-    vectors = math.ceil(columns / perf_model.vlen)
-    return vectors * 6 * perf_model.instr["V_BASIC"] * math.prod(row_sizes)
+    *row_sizes, column_count = operation.output_shapes[0]
+    vector_count = math.ceil(column_count / perf_model.vlen)
+    return vector_count * 6 * perf_model.instr["V_BASIC"] * math.prod(row_sizes)
 
 
 # The methods below read the sequence length and the batch only as their product, so the rows are
@@ -156,8 +164,8 @@ def _calculate_softmax_cycles(perf_model: PerfModel, operation) -> int | None:
     if not shape or len(positional) < 2:
         return None
     row_sizes = list(shape)
-    columns = row_sizes.pop(positional[1])
-    return perf_model.softmax_full_seq(columns, math.prod(row_sizes), 1)
+    column_count = row_sizes.pop(positional[1])
+    return perf_model.softmax_full_seq(column_count, math.prod(row_sizes), 1)
 
 
 def _calculate_embedding_cycles(perf_model: PerfModel, operation) -> int | None:

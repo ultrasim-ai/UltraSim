@@ -43,7 +43,7 @@ if __name__ == "__main__":
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `hardware_config` | PLENA's [hardware sizes and latency settings](#use-another-hardware-size). | `data/plena/plena_settings.toml` |
+| `hardware_config` | PLENA's [hardware sizes and latency settings](#use-another-hardware-size). An `HLEN` above `MLEN` raises `ValueError`. | `data/plena/plena_settings.toml` |
 | `frequency_hz` | The clock frequency that turns cycles into time. A value of 0 or less raises `ValueError`. | `1e9` |
 
 ## Read PLENA's time
@@ -117,8 +117,8 @@ The pricer returns 0 for the operations below and counts them:
 
 - Every operation that is not in the table, such as `mul`, `pow`, `log_softmax` and a change of dtype.
 - An operation in the table whose shapes do not match, such as an add with a number or with a broadcast shape.
-- The norm layers. `torch.nn.RMSNorm` records several operations, and `torch.nn.LayerNorm` records
-  `native_layer_norm.default`. None of these is priced.
+- The norm layers. `torch.nn.RMSNorm` records one operation or several, by the device of the trace, and
+  `torch.nn.LayerNorm` records `native_layer_norm.default`. None of these is priced.
 - Every backward operation, because PLENA models inference. `backward_count` counts them.
 
 A bias in `addmm.default` also adds no time, but no counter holds it.
