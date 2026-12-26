@@ -7,6 +7,7 @@ import json
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 import ultrasim
 from tests.builders import (
@@ -15,8 +16,10 @@ from tests.builders import (
     toy_layer_model,
     write_profiling_run,
 )
+from tests.common import op_graph_records, rank_operations
 from tests.fakes import fake_data_dir, fake_modules
 from ultrasim.engine import Traces
+from ultrasim.frontend import tracing
 from ultrasim.frontend.compute_modeling.pricing import ProfiledOpCall
 from ultrasim.machine_profile import MachineProfile
 
@@ -105,3 +108,50 @@ def test_step_that_runs_again_frees_the_input_and_its_gradient(monkeypatch, tmp_
         return traces.memory["peak_memory_bytes"]
 
     assert trace_steps(4) == trace_steps(2)
+
+
+def run_step_with_block_code(model):
+    """A step whose activation and all-reduce are the block's own code, outside any module."""
+    activations = torch.nn.functional.silu(model(torch.randn(32, 64)))
+    dist.all_reduce(activations)
+
+
+def read_device_operation_names(traces) -> list[str]:
+    return [
+        operation.name
+        for operation in rank_operations(op_graph_records(traces.workload), 0)
+        if not operation.name.endswith(":host")
+    ]
+
+
+def test_trace_records_block_code_outside_modules(monkeypatch, tmp_path):
+    fake_modules(monkeypatch, ["megatron"])
+    fake_calibration(fake_data_dir(monkeypatch, tmp_path))
+    machine = MachineProfile.from_path(machine_profile_dir(tmp_path, gpu_count=2))
+    with torch.device("meta"):
+        model = torch.nn.Linear(64, 64, bias=False)
+
+    with ultrasim.trace(machine=machine, world_size=2, model=model) as traces:
+        run_step_with_block_code(model)
+
+    assert read_device_operation_names(traces) == [
+        "0_randn.default",
+        "1_mm.default",
+        "2_silu.default",
+        "3_allreduce_",
+        "4_allreduce__wait",
+    ]
+
+
+def test_tracing_leaves_adapter_block_code_unrecorded(monkeypatch, tmp_path):
+    fake_modules(monkeypatch, ["megatron"])
+    fake_calibration(fake_data_dir(monkeypatch, tmp_path))
+    machine = MachineProfile.from_path(machine_profile_dir(tmp_path, gpu_count=2))
+    with torch.device("meta"):
+        model = torch.nn.Linear(64, 64, bias=False)
+
+    # an adapter's block also holds its framework's setup, so only a module's operations count
+    with tracing.Tracing(machine, 2, 0, model, "cpu") as traces:
+        run_step_with_block_code(model)
+
+    assert read_device_operation_names(traces) == ["0_mm.default"]

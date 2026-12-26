@@ -1629,7 +1629,11 @@ class Tracing:
     Whichever it is, each operation takes its host issue time from the machine's host profile, a row
     it lacks estimated, and the memory report is the machine's; the config is the machine cut to
     `gpus`, the first `world_size` GPUs when unset. `Traces.pricing` records how the times were
-    priced. A recording with a compiled region (`compiled_regions`) is refused."""
+    priced. A recording with a compiled region (`compiled_regions`) is refused.
+
+    `is_block_code_recorded`: the block is the caller's own step, so its operations outside any
+    module are recorded too, under the root module's name (as `framework_code`). An adapter whose
+    block also holds a framework's setup leaves it false and names what it records itself."""
 
     def __init__(
         self,
@@ -1640,12 +1644,14 @@ class Tracing:
         device: torch.device | str,
         gpus=None,
         pricer=None,
+        is_block_code_recorded: bool = False,
     ) -> None:
         from ultrasim.engine.config.sim_config import SimConfig
 
         config = machine.sim_config(range(world_size) if gpus is None else gpus)
         self.machine = machine
         self.pricer = pricer
+        self.is_block_code_recorded = is_block_code_recorded
         self.gpu = next(
             node["gpu_type"]
             for node in config["machine"]["topology"]["nodes"]
@@ -1661,6 +1667,9 @@ class Tracing:
 
         self.block = self.recorded()
         self.recording = self.block.__enter__()
+        if self.is_block_code_recorded:
+            recorder = _active_recorder()
+            (recorder.framework,) = recorder.modules.parents
         self.traces = Traces(None, None)
         return self.traces
 

@@ -147,9 +147,10 @@ def test_pricer_sets_device_time(machine):
     traces = trace_reduced_linear(machine, CallablePricer(lambda operation: 2.5))
 
     assert read_device_ns(traces) == {
-        "0_addmm.default": 2_500_000,
-        "1_max.dim": 2_500_000,
-        "2_clone.default": 0,
+        "0_randn.default": 2_500_000,
+        "1_addmm.default": 2_500_000,
+        "2_max.dim": 2_500_000,
+        "3_clone.default": 0,
     }
     assert traces.pricing["label_to_time_fraction"] == {"custom": 1.0}
 
@@ -159,8 +160,13 @@ def test_pricer_receives_each_priced_operation(machine):
 
     trace_reduced_linear(machine, pricer)
 
-    # neither the contiguous copy nor the all-reduce and its wait
-    assert [operation.name for operation in pricer.operations] == ["addmm.default", "max.dim"]
+    # the block's own input, then the model's; neither the contiguous copy nor the all-reduce and
+    # its wait
+    assert [operation.name for operation in pricer.operations] == [
+        "randn.default",
+        "addmm.default",
+        "max.dim",
+    ]
 
 
 def test_pricer_reads_output_shapes(machine):
@@ -172,8 +178,8 @@ def test_pricer_reads_output_shapes(machine):
     device_ns = read_device_ns(trace_reduced_linear(machine, pricer))
 
     # 16 x 32 elements, then 16
-    assert device_ns["0_addmm.default"] == 512_000
-    assert device_ns["1_max.dim"] == 16_000
+    assert device_ns["1_addmm.default"] == 512_000
+    assert device_ns["2_max.dim"] == 16_000
 
 
 def test_pricer_receives_documented_fields(machine):
@@ -181,7 +187,7 @@ def test_pricer_receives_documented_fields(machine):
 
     trace_reduced_linear(machine, pricer)
 
-    product = pricer.operations[0]
+    product = pricer.operations[1]
     positional, keywords = product.arguments
     assert product.name == "addmm.default"
     assert product.op_name == ""
@@ -209,16 +215,17 @@ def test_pricer_keeps_host_and_memory(machine):
     assert host_ns == read_host_ns(default)
     # the one launch row of the fake calibration, and its all-reduce row
     assert host_ns == {
-        "0_addmm.default:host": 1_000,
-        "1_max.dim:host": 1_000,
-        "2_clone.default:host": 1_000,
-        "3_allreduce_:host": 5_000,
+        "0_randn.default:host": 1_000,
+        "1_addmm.default:host": 1_000,
+        "2_max.dim:host": 1_000,
+        "3_clone.default:host": 1_000,
+        "4_allreduce_:host": 5_000,
     }
     assert priced.memory == default.memory
     assert priced.memory_section == default.memory_section
     assert priced.pricing["calibrated"] == default.pricing["calibrated"]
-    # the GPU pricing estimates the two priced op calls; a caller's pricer leaves it unasked
-    assert default.pricing["unmeasured_points"] - priced.pricing["unmeasured_points"] == 2
+    # the GPU pricing estimates the three priced op calls; a caller's pricer leaves it unasked
+    assert default.pricing["unmeasured_points"] - priced.pricing["unmeasured_points"] == 3
     assert default.pricing["label_to_time_fraction"] == {"fallback_efficiency": 1.0}
 
 
@@ -265,7 +272,7 @@ def test_trace_rejects_wrong_time(machine, returned, text):
         with ultrasim.trace(machine=machine, world_size=2, model=model, pricer=pricer) as traces:
             model(torch.randn(16, 64))
 
-    assert f"returned {text} for operation 1 (max.dim)" in str(refusal.value)
+    assert f"returned {text} for operation 2 (max.dim)" in str(refusal.value)
     assert traces.raised
     assert traces.workload is None
 
@@ -306,6 +313,6 @@ def test_trace_rejects_compiled_region(machine, has_pricer):
             with tracing.compiled_regions((f"{__name__}.scale_rows",)):
                 model(torch.randn(16, 64))
 
-    assert "operation 0 (mul.Tensor)" in str(refusal.value)
+    assert "operation 1 (mul.Tensor)" in str(refusal.value)
     assert "compiled region scale_rows" in str(refusal.value)
     assert pricer.operations == []

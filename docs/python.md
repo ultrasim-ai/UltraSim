@@ -64,6 +64,11 @@ if __name__ == "__main__":
 
 Inside the block, the tensors and the process group are fake. One real GPU is enough for any `world_size`.
 
+The block is the step that is simulated. `trace` records every operation that the block runs on the device, in a
+module or not: a call of a layer, a function such as `torch.nn.functional.softmax`, a collective, and the creation of a
+tensor. A layer that is built inside the block also has its initialisation recorded. To leave it out, build the model
+outside the block and pass it as `model`.
+
 | Parameter of `trace` | Description | Default |
 | --- | --- | --- |
 | `machine` | The machine to simulate. | Required |
