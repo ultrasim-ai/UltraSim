@@ -78,8 +78,10 @@ def trace(
     """Record a custom torch model's step as rank `rank` of `world_size` on `machine`'s first
     `world_size` GPUs, as a `with` block (`with ultrasim.trace(...) as traces:`) or a decorator on
     the step (each call returns a `Traces`); `model`, built outside on the meta device, runs on fake
-    tensors on `device` (`tracing.record`). A `world_size` above the machine's GPUs is refused. A
-    `machine` whose GPU no calibration run holds prints `warn_uncalibrated`'s line first. `rank` is
+    tensors on `device` (`tracing.record`). Every operation the block runs on the device is
+    recorded, in a module or not: the block is the step that is simulated. A `world_size` above the
+    machine's GPUs is refused. A `machine` whose GPU no calibration run holds prints
+    `warn_uncalibrated`'s line first. `rank` is
     the recorded rank; `device` is the fake tensors' device. `pricer` (`ultrasim.Pricer`) gives each
     operation that launches a GPU kernel its time on the device; None is the built-in GPU pricing.
     The host time, the memory report and the network are `machine`'s under either. Returns the
@@ -94,4 +96,6 @@ def trace(
     from .tracing import Tracing
 
     warn_uncalibrated(machine.is_calibrated, has_caller_pricer=pricer is not None)
-    return Tracing(machine, world_size, rank, model, device, pricer=pricer)
+    return Tracing(
+        machine, world_size, rank, model, device, pricer=pricer, is_block_code_recorded=True
+    )
