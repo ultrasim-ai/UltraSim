@@ -75,7 +75,9 @@ def run_torchtitan_training(experiment, profile, out: Path, launcher) -> dict:
     job, step_count = build_step_job(experiment)
     world_size = len(training.gpus)
     with initialize_distributed(job, world_size) as dims:
-        with Tracing(profile, world_size, 0, None, _DEVICE, gpus=training.gpus) as traces:
+        with Tracing(
+            profile, world_size, 0, None, _DEVICE, gpus=training.gpus, is_block_code_recorded=False
+        ) as traces:
             with build_trainer(job, dims) as trainer:
                 print(
                     f"RUN firing train_step sequences {job.training.local_batch_size} "

@@ -877,9 +877,10 @@ def _non_blocking(func, args, kwargs) -> bool:
 
 
 class _Recorder(TorchDispatchMode):
-    """Records the operators a module's forward and backward dispatch: building the model and
-    its inputs is not the workload. Every collective launch it keeps is waited on: where it
-    waits at once, where its output is first read, or at the end of the rank."""
+    """Records the operators a module's forward and backward dispatch, and under `framework_code`
+    or `scope` those outside any module; otherwise building the model and its inputs is not the
+    workload. Every collective launch it keeps is waited on: where it waits at once, where its
+    output is first read, or at the end of the rank."""
 
     def __init__(
         self,
@@ -1620,6 +1621,9 @@ def record(
     workload.peak_memory = memory_tracker.peak_memory()
 
 
+BLOCK_MODULE = "block"
+
+
 class Tracing:
     """`ultrasim.trace`'s object. As a `with` block it yields an empty `Traces` and fills it on
     exit; as a decorator each call of the step records it anew and returns a new `Traces`. On exit
@@ -1631,9 +1635,9 @@ class Tracing:
     `gpus`, the first `world_size` GPUs when unset. `Traces.pricing` records how the times were
     priced. A recording with a compiled region (`compiled_regions`) is refused.
 
-    `is_block_code_recorded`: the block is the caller's own step, so its operations outside any
-    module are recorded too, under the root module's name (as `framework_code`). An adapter whose
-    block also holds a framework's setup leaves it false and names what it records itself."""
+    `is_block_code_recorded`: whether the block's operations outside any module are recorded, under
+    the module `BLOCK_MODULE` (`framework_code`). True for a caller's own step, all of which is the
+    workload; false for a block that also holds a framework's setup."""
 
     def __init__(
         self,
@@ -1644,7 +1648,8 @@ class Tracing:
         device: torch.device | str,
         gpus=None,
         pricer=None,
-        is_block_code_recorded: bool = False,
+        *,
+        is_block_code_recorded: bool,
     ) -> None:
         from ultrasim.engine.config.sim_config import SimConfig
 
@@ -1665,11 +1670,11 @@ class Tracing:
     def __enter__(self):
         from ultrasim.engine import Traces
 
-        self.block = self.recorded()
-        self.recording = self.block.__enter__()
-        if self.is_block_code_recorded:
-            recorder = _active_recorder()
-            (recorder.framework,) = recorder.modules.parents
+        with contextlib.ExitStack() as block:
+            self.recording = block.enter_context(self.recorded())
+            if self.is_block_code_recorded:
+                block.enter_context(framework_code(BLOCK_MODULE))
+            self.block = block.pop_all()
         self.traces = Traces(None, None)
         return self.traces
 

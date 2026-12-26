@@ -111,7 +111,6 @@ def test_step_that_runs_again_frees_the_input_and_its_gradient(monkeypatch, tmp_
 
 
 def run_step_with_block_code(model):
-    """A step whose activation and all-reduce are the block's own code, outside any module."""
     activations = torch.nn.functional.silu(model(torch.randn(32, 64)))
     dist.all_reduce(activations)
 
@@ -150,8 +149,7 @@ def test_tracing_leaves_adapter_block_code_unrecorded(monkeypatch, tmp_path):
     with torch.device("meta"):
         model = torch.nn.Linear(64, 64, bias=False)
 
-    # an adapter's block also holds its framework's setup, so only a module's operations count
-    with tracing.Tracing(machine, 2, 0, model, "cpu") as traces:
+    with tracing.Tracing(machine, 2, 0, model, "cpu", is_block_code_recorded=False) as traces:
         run_step_with_block_code(model)
 
     assert read_device_operation_names(traces) == ["0_mm.default"]
