@@ -1,0 +1,13 @@
+The PLENA settings and instruction latencies in this directory are copied from PLENA_Simulator.
+
+SPDX-FileCopyrightText: Copyright 2026 AICrossSim
+SPDX-License-Identifier: Apache-2.0 (the text is the repository's LICENSE)
+
+Source: https://github.com/AICrossSim/PLENA_Simulator, commit bfed7e1fecb982c8b3e311bd31d3d325388aa08b
+  customISA_lib.json   <- analytic_models/performance/customISA_lib.json
+  plena_settings.toml  <- plena_settings.toml
+
+Changes: none; both files are unchanged.
+
+To update the copy, take these two files and analytic_models/performance/perf_model.py from one commit. Make the
+changes to perf_model.py that entry 7 of the repository's NOTICE lists, and write the new commit here and there.

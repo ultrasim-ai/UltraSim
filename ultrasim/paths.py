@@ -16,7 +16,7 @@ def cache_dir() -> Path:
 
 def data_dir() -> Path:
     """The package's data (`calibrations/`, `collective_tables/`, `models/`,
-    `machine_profiles/`): `ultrasim/data` in an installed wheel, else the checkout's
+    `machine_profiles/`, `plena/`): `ultrasim/data` in an installed wheel, else the checkout's
     `data/`.
     """
     installed = Path(__file__).with_name("data")

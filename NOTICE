@@ -49,6 +49,15 @@ This repository includes or adapts the following third-party material.
    Source: https://github.com/aliyun/SimCCL and https://github.com/NVIDIA/nccl
    License: LICENSE for the SimCCL part; "NCCL" under "License texts" below for the NCCL part.
 
+7. PLENA's performance model (Apache-2.0)
+   ultrasim/frontend/compute_modeling/plena/perf_model.py
+     copied from analytic_models/performance/perf_model.py at commit bfed7e1fecb982c8b3e311bd31d3d325388aa08b,
+     Copyright 2026 AICrossSim; four changes: the header; tomllib in place of toml, on a file opened in binary
+     mode; the line breaks of black and isort; the comment lines above 100 characters wrapped
+   data/plena/customISA_lib.json and data/plena/plena_settings.toml
+     copied unchanged from the same commit; data/plena/NOTICE lists their source paths
+   Source: https://github.com/AICrossSim/PLENA_Simulator
+
 License texts
 
 ==================== PyTorch ====================

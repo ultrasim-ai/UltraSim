@@ -20,6 +20,7 @@ PACKAGE_DATA = (
     "collective_tables",
     "models",
     "machine_profiles",
+    "plena",
 )
 
 
