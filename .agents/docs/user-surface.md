@@ -26,8 +26,9 @@ rules name its entries and names.
 
 - **The public Python API takes objects, never paths.** `Experiment.from_yaml`
   turns a path into an object once; `ultrasim.simulate` is the one simulation entry, and it takes an
-  Experiment, a Traces object or a list of them; `__all__` equals the documented API. A function that takes a path hides its parsing and cannot
-  take an object built in code.
+  Experiment, a Traces object or a list of them; `ultrasim.__all__` equals the API that
+  [`docs/python.md`](../../docs/python.md) documents; a device's pricer is documented at its module.
+  A function that takes a path hides its parsing and cannot take an object built in code.
 
 - **A custom model is traced with `ultrasim.trace`, as a `with` block or a decorator.** It is one
   entry in two forms; a second tracing entry would be two paths to one action. `ultrasim.trace`
