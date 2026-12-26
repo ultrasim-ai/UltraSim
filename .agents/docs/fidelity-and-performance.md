@@ -9,6 +9,10 @@ Read this before making or recording a fidelity or performance claim, when a num
   MTP elsewhere. A deterministic tie-break is enough; ns-3's event order is not a target. A serving
   or training step's fidelity is its error against a real execution, and an error within ±10 % is
   accepted.
+- **A step time with no real execution to compare with is unmeasured,** and is stated so. A Megatron
+  step time with `pipeline_model_parallel_size` above 1 is one. When a real execution exists,
+  compare each pipeline stage and not only the step: an error of an early stage reaches the later
+  ones.
 - **Identity** is one digest on every cell across launch shapes and launches of one commit's
   kernel, compared within that commit only.
 - **Bias**: when a modelling choice can err either way, the simulation overestimates time.

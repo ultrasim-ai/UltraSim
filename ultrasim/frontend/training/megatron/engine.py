@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Megatron as a training engine: a micro-batch of the model traced once
-(`trace.megatron_micro_batch`) and cached (`MegatronEngine.trace`), each op call priced on the
+(`trace.megatron_micro_batch`; with pipeline parallelism each stage's,
+`trace.megatron_pipeline_stages`) and cached (`MegatronEngine.trace`), each op call priced on the
 GPU's profiling table and the host profile (`firing_cost`) and the collectives by the
-engine, launched once and multiplied by the firing's micro-batches (`MegatronEngine.cost`); and
+engine, launched once and multiplied by the firing's micro-batches, with pipeline parallelism by
+its mini-batches (`MegatronEngine.cost`); and
 Megatron's facts the host chain counts on (`optimizer_shard`, `ddp_buffers`,
 `gradient_bucket_bytes`, `host_counts`); and the closed table of the options a `training` section
 sets (`megatron_options`). Nothing here imports torch, vLLM or Megatron at module top.
@@ -39,10 +41,24 @@ from ultrasim.frontend.compute_modeling.pricing import (
     get_op_directory_name,
     get_recorded_op_name,
 )
-from ultrasim.frontend.operator_cost import OperatorCost, build_operation_op_calls, cost
+from ultrasim.frontend.operator_cost import (
+    OperatorCost,
+    build_operation_op_calls,
+    cost,
+    price_drain_ns,
+    price_transfer_ns,
+)
 from ultrasim.frontend.task import PendingLaunch, issue_launch
+from ultrasim.frontend.training.pipeline import (
+    EventHostCost,
+    PricedOperations,
+    StageProgram,
+    StageTrace,
+    assemble_stage,
+    build_op_graph,
+)
 
-from .model import megatron_provider
+from .model import megatron_provider, moe_layer_count
 
 
 @dataclass(frozen=True)
@@ -52,6 +68,16 @@ class Traced:
 
     workload: object
     model_parameters: object
+    trace_s: float
+
+
+@dataclass(frozen=True)
+class TracedPipeline:
+    """The stages of a training mini-batch at pipeline parallel > 1, in stage order, traced together
+    (`trace.megatron_pipeline_stages`); `trace_s` is the tracing's wall. Each stage's schedule is
+    that of the mini-batch's micro-batch count."""
+
+    stages: tuple[StageTrace, ...]
     trace_s: float
 
 
@@ -166,36 +192,47 @@ class MegatronEngine:
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
-    def trace_key(self, rows) -> str:
+    def trace_key(self, rows, micro_batch_count: int | None = None) -> str:
         """The sha256 of what a micro-batch of `rows` traces on: the model, the parallelism, the
         rows, `train`, `record`'s qualified name and the machine's compute capability, from which
-        a framework chooses its kernels."""
+        a framework chooses its kernels. At pipeline parallel > 1 also `micro_batch_count`, the
+        mini-batch's micro-batches, which each stage's schedule depends on; without a pipeline it
+        is not read."""
         record = f"{self.record.__module__}.{self.record.__qualname__}"
         capability = _parse_engine_compute_capability(self)
         values = [self.model, self.parallelism, rows, self.train, record, capability]
+        pipeline_parallel = self.parallelism.get("pipeline_parallel", 1)
+        if pipeline_parallel > 1:
+            if micro_batch_count is None:
+                raise ValueError(
+                    f"pipeline_model_parallel_size {pipeline_parallel}: the trace holds the "
+                    f"schedule of a whole mini-batch; supply micro_batch_count"
+                )
+            values.append(micro_batch_count)
         return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
-    def trace(self, rows) -> Traced:
-        """A micro-batch of `rows` traced once a trace key (`trace_key`), whatever the threads
+    def trace(self, rows, micro_batch_count: int | None = None) -> Traced | TracedPipeline:
+        """A micro-batch of `rows`, at pipeline parallel > 1 every stage of a mini-batch of
+        `micro_batch_count` of them, traced once a trace key (`trace_key`), whatever the threads
         asking: from `traces`, else from disk (`trace_path`), else traced and written. Off the main
         thread it is traced in a spawned process (`pretrace`), since tracing patches classes,
         Megatron's process groups and the default device process-wide; that prints
         `OFF-THREAD TRACE wall_s <s> trace_s <s>`."""
-        key = self.trace_key(rows)
+        key = self.trace_key(rows, micro_batch_count)
         with self._trace_locks_lock:
             key_lock = self._trace_locks.setdefault(key, threading.Lock())
         with key_lock:
             if key not in self.traces:
-                self.traces[key] = self._traced(rows)
+                self.traces[key] = self._traced(rows, micro_batch_count)
             return self.traces[key]
 
     def record_memory(self, rows, micro_batch_count: int):
         """The recording (`Trace`) whose `peak_memory` is a rank's on micro-batches of `rows`,
         `micro_batch_count` of them an optimizer step: the micro-batch's own trace, or, where the
-        time model traces another run, a recording of this one. It does so under pipeline
-        parallelism, which it refuses, for the stage that peaks highest
-        (`trace.megatron_stage_micro_batches`), and with the optimizer offloaded or precision-aware,
-        whose host part it prices apart (`offloaded_calls`)."""
+        time model traces another run, a recording of this one
+        (`trace.megatron_stage_micro_batches`). It traces another run under pipeline parallelism,
+        where the recording is that of the stage that peaks highest, and with the optimizer
+        offloaded or precision-aware, whose host part it prices apart (`offloaded_calls`)."""
         optimizer_options = {}
         if self.optimizer_offload_fraction > 0:
             optimizer_options = {
@@ -222,13 +259,13 @@ class MegatronEngine:
         )
         return max(workloads, key=lambda workload: workload.peak_memory.total_bytes)
 
-    def _traced(self, rows) -> Traced:
-        arguments = trace_arguments(self, rows)
+    def _traced(self, rows, micro_batch_count: int | None) -> Traced | TracedPipeline:
+        arguments = trace_arguments(self, rows, micro_batch_count)
         path = arguments[0]
         if threading.current_thread() is threading.main_thread() or path.exists():
             return cached_trace(*arguments)
         started = time.perf_counter()
-        pretrace([(self, rows)])
+        pretrace([(self, rows, micro_batch_count)])
         traced = cached_trace(*arguments)
         print(
             f"OFF-THREAD TRACE wall_s {time.perf_counter() - started:.2f} "
@@ -252,6 +289,53 @@ class MegatronEngine:
         }
         return dataclasses.replace(self, parallelism=parallelism).trace(rows)
 
+    def _check_pipeline_firing(self, batch, loads, first_issue_ns: dict | None) -> None:
+        """Refuse what one program of a whole training mini-batch does not carry."""
+        pipeline = f"pipeline_model_parallel_size {self.parallelism['pipeline_parallel']}"
+        if not self.train:
+            raise NotImplementedError(
+                f"a forward-only pass at {pipeline}: only a training mini-batch's stage schedule "
+                f"is simulated"
+            )
+        if batch.envelopes:
+            raise NotImplementedError(
+                f"packed micro-batches (Batch.envelopes) at {pipeline}: a mini-batch is one "
+                f"program of micro-batches of equal rows"
+            )
+        if first_issue_ns:
+            raise NotImplementedError(
+                f"a first launch's extra host issue (first_issue_ns) at {pipeline}: a mini-batch "
+                f"is one program, whose first micro-batch is not launched apart"
+            )
+        if self.parallelism.get("overlap_grad_reduce", False):
+            raise NotImplementedError(
+                f"overlap_grad_reduce at {pipeline}: every micro-batch of a stage is a copy of "
+                f"one, and with the option the closing one differs"
+            )
+        if self.optimizer_offload_fraction > 0:
+            raise NotImplementedError(
+                f"optimizer_cpu_offload (optimizer_offload_fraction "
+                f"{self.optimizer_offload_fraction}) at {pipeline}: the host's phases run between "
+                f"the gradient sync and the optimizer step, which are one program"
+            )
+        expert_parallel = self.parallelism.get("expert_parallel", 1)
+        if expert_parallel > 1:
+            raise NotImplementedError(
+                f"expert_model_parallel_size {expert_parallel} at {pipeline}: expert parallelism "
+                f"is not modelled across pipeline stages"
+            )
+        if loads:
+            raise NotImplementedError(
+                f"measured MoE loads of {len(loads)} layers at {pipeline}: only a dense model is "
+                f"modelled across pipeline stages"
+            )
+        expert_layer_count = moe_layer_count(self.model["config"])
+        if expert_layer_count:
+            raise NotImplementedError(
+                f"a model of {expert_layer_count} MoE layers at {pipeline}: only a dense model is "
+                f"modelled across pipeline stages"
+            )
+
     def cost(
         self,
         batch,
@@ -263,7 +347,21 @@ class MegatronEngine:
         programs on `launcher`, in flight together; `first_issue_ns`: the extra host ns of the
         first group's first launch, by part (`firing_cost`), a function of that group's trace since
         `costs` is one engine's. Each group's thread launches in a copy of the caller's
-        `contextvars` context. Returns the merged report (`merged_reports`)."""
+        `contextvars` context. Returns the merged report (`merged_reports`). At pipeline
+        parallel > 1 a group is the mini-batches of one micro-batch count, since each count has a
+        schedule of its own; a forward-only pass, packed micro-batches, `first_issue_ns`,
+        `overlap_grad_reduce`, an offloaded optimizer, expert parallelism, a model with MoE layers
+        and `loads` are refused there before any trace."""
+        groups = batch.groups()
+        pipeline_parallel = self.parallelism.get("pipeline_parallel", 1)
+        if pipeline_parallel > 1:
+            self._check_pipeline_firing(batch, loads, first_issue_ns)
+            groups = tuple(
+                (batch.rows, (micro_batch_count,) * mini_batch_count)
+                for micro_batch_count, mini_batch_count in collections.Counter(
+                    batch.micro_batches
+                ).items()
+            )
         keys = []
         missing = {}
         if self.parallelism.get("overlap_grad_reduce", False) and (
@@ -274,14 +372,15 @@ class MegatronEngine:
                 "launch's extra host issue (first_issue_ns): neither is traced for the closing "
                 "micro-batch"
             )
-        for index, (rows, micro_batches) in enumerate(batch.groups()):
+        for index, (rows, micro_batches) in enumerate(groups):
             first = index == 0 and bool(first_issue_ns)
-            key = (self.trace_key(rows), micro_batches, loads, first)
+            micro_batch_count = micro_batches[0] if pipeline_parallel > 1 else None
+            key = (self.trace_key(rows, micro_batch_count), micro_batches, loads, first)
             keys.append(key)
             if key not in self.costs:
                 issue_ns = first_issue_ns if first else None
                 missing[key] = (
-                    self.trace(rows),
+                    self.trace(rows, micro_batch_count),
                     micro_batches,
                     issue_ns,
                     self._trace_non_closing(rows, micro_batches),
@@ -361,6 +460,8 @@ tracer_sources = (
     "frontend/fake_collectives.py",
     "frontend/fakification.py",
     "frontend/memory",
+    # a pipeline's cached trace pickles its records
+    "frontend/training/pipeline.py",
     *_op_class_sources,
     *_megatron_sources,
     "engine/lowering/op_graph.py",
@@ -382,8 +483,8 @@ def tracer_digest(record) -> str:
     return digest.hexdigest()
 
 
-def trace_path(engine: MegatronEngine, rows) -> Path:
-    key = tracer_digest(engine.record) + engine.trace_key(rows)
+def trace_path(engine: MegatronEngine, rows, micro_batch_count: int | None = None) -> Path:
+    key = tracer_digest(engine.record) + engine.trace_key(rows, micro_batch_count)
     return trace_directory() / f"{hashlib.sha256(key.encode()).hexdigest()}.pkl"
 
 
@@ -394,17 +495,18 @@ def _parse_engine_compute_capability(engine: MegatronEngine) -> tuple[int, int] 
     return parse_compute_capability(None if pricer is None else pricer.op_call_pricer.accelerator)
 
 
-def trace_arguments(engine: MegatronEngine, rows) -> tuple:
+def trace_arguments(engine: MegatronEngine, rows, micro_batch_count: int | None = None) -> tuple:
     """What `cached_trace` reads of `engine` for `rows`; a worker gets these, not the engine,
     whose launcher does not pickle."""
     return (
-        trace_path(engine, rows),
+        trace_path(engine, rows, micro_batch_count),
         engine.model,
         engine.parallelism,
         rows,
         engine.train,
         engine.record,
         _parse_engine_compute_capability(engine),
+        micro_batch_count,
     )
 
 
@@ -416,23 +518,29 @@ def cached_trace(
     train,
     record,
     capability: tuple[int, int] | None,
-) -> Traced:
-    """The micro-batch at `path`, else traced (`trace.megatron_micro_batch`) at the machine's
-    compute `capability` and written there."""
+    micro_batch_count: int | None = None,
+) -> Traced | TracedPipeline:
+    """The trace at `path`, else traced at the machine's compute `capability` and written there: the
+    micro-batch (`trace.megatron_micro_batch`), or at pipeline parallel > 1 every stage of a
+    training mini-batch of `micro_batch_count` micro-batches (`trace.megatron_pipeline_stages`)."""
     if path.exists():
         return pickle.loads(path.read_bytes())
     pipeline_parallel = parallelism.get("pipeline_parallel", 1)
-    if pipeline_parallel > 1:
+    if pipeline_parallel > 1 and not train:
         raise NotImplementedError(
-            f"the time model carries no pipeline schedule (pipeline_model_parallel_size "
-            f"{pipeline_parallel})"
+            f"a forward-only pass at pipeline_model_parallel_size {pipeline_parallel}: a stage's "
+            f"schedule is a training mini-batch's"
         )
     set_compute_capability(capability)
-    from .trace import megatron_micro_batch
+    from .trace import megatron_micro_batch, megatron_pipeline_stages
 
     started = time.perf_counter()
-    workload, model_parameters = megatron_micro_batch(model, parallelism, rows, train, record)
-    traced = Traced(workload, model_parameters, time.perf_counter() - started)
+    if pipeline_parallel > 1:
+        stages = megatron_pipeline_stages(model, parallelism, rows, record, micro_batch_count)
+        traced = TracedPipeline(stages, time.perf_counter() - started)
+    else:
+        workload, model_parameters = megatron_micro_batch(model, parallelism, rows, train, record)
+        traced = Traced(workload, model_parameters, time.perf_counter() - started)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
         pickle.dump(traced, handle)
@@ -445,15 +553,16 @@ def _traced_alone(*arguments) -> float:
 
 
 def pretrace(groups: list[tuple]) -> float:
-    """Every distinct trace key of `groups`, each an (engine, rows) micro-batch, not on disk traced
-    and written, one process a key, as many at once as the node's free cores hold; prints
+    """Every distinct trace key of `groups`, each an (engine, rows, micro_batch_count) as
+    `MegatronEngine.trace` takes them, not on disk traced and written, one process a key (a
+    pipeline's stages are one key), as many at once as the node's free cores hold; prints
     `TRACED <i>/<n>` a key and returns the wall."""
     started = time.perf_counter()
     missing = {}
-    for engine, rows in groups:
-        key = engine.trace_key(rows)
-        if not trace_path(engine, rows).exists():
-            missing.setdefault(key, trace_arguments(engine, rows))
+    for engine, rows, micro_batch_count in groups:
+        key = engine.trace_key(rows, micro_batch_count)
+        if not trace_path(engine, rows, micro_batch_count).exists():
+            missing.setdefault(key, trace_arguments(engine, rows, micro_batch_count))
     if not missing:
         return time.perf_counter() - started
     free_cores = len(os.sched_getaffinity(0)) - math.ceil(os.getloadavg()[0])
@@ -475,13 +584,22 @@ def pretrace(groups: list[tuple]) -> float:
 def get_firing_op_calls(pairs: list) -> list[OpCall]:
     """The op calls every micro-batch group of every firing (`pairs`, each an engine and its
     `TrainingFiring`) prices, each group traced first (`pretrace`), read as `operator_reads` reads
-    them: the micro-batch's at the firing's MoE loads, then each charged scope's."""
+    them: the micro-batch's at the firing's MoE loads, then each charged scope's. Pipeline
+    parallel > 1 is refused before any trace."""
+    for engine, _ in pairs:
+        pipeline_parallel = engine.parallelism.get("pipeline_parallel", 1)
+        if pipeline_parallel > 1:
+            raise NotImplementedError(
+                f"pipeline_model_parallel_size {pipeline_parallel}: the op calls of a firing are "
+                f"read from one stage's trace; supply an experiment without pipeline parallelism"
+            )
     groups = [
         (engine, rows, firing.loads)
         for engine, firing in pairs
         for rows, _ in firing.batch.groups()
     ]
-    pretrace([(engine, rows) for engine, rows, _ in groups])
+    # without a pipeline a trace holds one micro-batch, whatever the mini-batch's count
+    pretrace([(engine, rows, None) for engine, rows, _ in groups])
     calls = []
     for engine, rows, loads in groups:
         for _, operations, hot_tokens in read_operations(engine.trace(rows), engine, loads):
@@ -640,9 +758,10 @@ def sum_operator_ms(operations, device_ns) -> collections.Counter:
 
 
 def sum_micro_batch_work(launched_micro_batches) -> dict:
-    """The report's FLOPs and operator ms of a firing's micro-batches on the traced rank: each
-    `(operations, device ns, launch count)` traced micro-batch's (`count_flops`, `sum_operator_ms`)
-    times its count."""
+    """The report's FLOPs and operator ms of a firing's micro-batches, summed over
+    `launched_micro_batches`: each `(operations, device ns, launch count)` traced micro-batch's
+    (`count_flops`, `sum_operator_ms`) times its count. The sums are the traced rank's, or, where
+    the micro-batches are those of every pipeline stage, one rank of each stage's together."""
     hardware_flops = model_flops = 0
     operator_to_ms = collections.Counter()
     for operations, device_ns, launch_count in launched_micro_batches:
@@ -681,6 +800,106 @@ def tally_launches(micro_batches, warm, first, other, is_split: bool):
     return engine_launches, sim_calls, engine_report, closing_launches
 
 
+def price_stage(stage: StageTrace, reads: Reads, eager_kernel_gap_ns: float) -> StageProgram:
+    """`stage`'s mini-batch at the prices of its `reads`: its micro-batch, priced whole, copied into
+    each pass of its schedule, and its closing parts."""
+
+    def price_part(name: str) -> PricedOperations:
+        scope_cost = reads.scopes[name]
+        return PricedOperations(
+            tuple(stage.workload.scopes[name].operations),
+            tuple(eager_device_ns(scope_cost, eager_kernel_gap_ns)),
+            scope_cost.host_ns,
+        )
+
+    return StageProgram(
+        price_part("gradient_zeroing"),
+        assemble_stage(
+            stage,
+            eager_device_ns(reads.micro_batch, eager_kernel_gap_ns),
+            reads.micro_batch.host_ns,
+        ),
+        price_part("gradient_sync"),
+        price_part("optimizer_step"),
+    )
+
+
+def pipeline_firing_cost(
+    traced: TracedPipeline, engine: MegatronEngine, micro_batches: tuple[int, ...], loads, launcher
+) -> tuple[dict, object, object]:
+    """`firing_cost` at pipeline parallel > 1: a mini-batch of every stage, its closing parts among
+    it, is one program (`pipeline.build_op_graph`), launched once and charged once a mini-batch of
+    `micro_batches`, which all hold the micro-batch count `traced`'s schedules have. The closing
+    parts under `mini_batch` read 0 s, since the program holds them. The FLOPs are the mean of the
+    stages' ranks, a rank's as elsewhere (every stage has as many ranks), the device ms the sum of
+    one rank of each stage, and the parameters those of the stage with the most."""
+    gap_ns = engine.eager_kernel_gap_ns
+    stages = traced.stages
+    stage_reads = [
+        operator_reads(Traced(stage.workload, stage.parameters, traced.trace_s), engine, loads)
+        for stage in stages
+    ]
+    host = engine.host_profile
+    block_size = stages[0].workload.world_size // len(stages)
+    op_graph = build_op_graph(
+        [price_stage(stage, reads, gap_ns) for stage, reads in zip(stages, stage_reads)],
+        block_size,
+        EventHostCost(
+            send_ns=price_transfer_ns(host, is_send=True),
+            receive_ns=price_transfer_ns(host, is_send=False),
+            drain_ns=price_drain_ns(host),
+        ),
+    )
+    stage_ranks = range(0, len(stages) * block_size, block_size)
+    pending = issue_launch(op_graph, Path(engine.config), launcher, traced.trace_s, stage_ranks)
+    launch, engine_report = launch_report(pending)
+
+    launched_micro_batches = [
+        (stage.workload.operations, eager_device_ns(reads.micro_batch, gap_ns), sum(micro_batches))
+        for stage, reads in zip(stages, stage_reads)
+    ]
+    work = sum_micro_batch_work(launched_micro_batches)
+    for key in ("micro_batch_hardware_flops", "micro_batch_model_flops"):
+        work[key] = round(work[key] / len(stages))
+    mini_batch_label_to_ms = collections.Counter()
+    mini_batch_operator_to_ms = collections.Counter()
+    for stage, reads in zip(stages, stage_reads):
+        for name, scope_cost in reads.scopes.items():
+            operations = stage.workload.scopes[name].operations
+            # `update` adds, so a label whose sum is at most 0 stays (`+` would drop it)
+            mini_batch_label_to_ms.update(scope_cost.label_to_ms)
+            mini_batch_operator_to_ms.update(
+                sum_operator_ms(operations, eager_device_ns(scope_cost, gap_ns))
+            )
+    report = {
+        "micro_batch_label_to_ms": dict(
+            label_to_ms_by_launch((reads, sum(micro_batches)) for reads in stage_reads)
+        ),
+        "mini_batch_label_to_ms": dict(mini_batch_label_to_ms),
+        **work,
+        "mini_batch_operator_to_ms": dict(mini_batch_operator_to_ms),
+        "engine_launches": ((len(micro_batches), launch["finish_ns"] / 1e9),),
+        "sim_calls": (launch["sim_call"],),
+        "operations": sum(len(stage.workload.operations) for stage in stages),
+        "parameters": max(
+            (stage.parameters for stage in stages),
+            key=lambda parameters: parameters["expert"] + parameters["dense"],
+        ),
+        "pricer": engine.pricer,
+        "mini_batch": {name: {"finish_ns": 0} for name in stage_reads[0].scopes},
+    }
+    return report, pending.workload, engine_report
+
+
+def _check_eager_kernel_gap(engine: MegatronEngine) -> None:
+    """Refuse to cost an engine that only traces."""
+    if engine.eager_kernel_gap_ns is None:
+        raise ValueError(
+            "the engine holds no eager kernel gap: pass eager_kernel_gap_ns "
+            "(MachineProfile.eager_kernel_gap_ns) to cost its launches"
+        )
+
+
 def firing_cost(
     traced,
     engine: MegatronEngine,
@@ -712,17 +931,16 @@ def firing_cost(
     ms over the micro-batches' launches (`sum_micro_batch_work`) and the operator ms of the
     mini-batch parts, each run once (`mini_batch_operator_to_ms`). Every launch is issued
     (`issue_launch`) before any is collected, and every one issued has ended before the first error
-    is raised; they are collected in this order whatever order they complete in.
+    is raised; they are collected in this order whatever order they complete in. A `TracedPipeline`
+    is costed as one program (`pipeline_firing_cost`).
     """
     from .routing import all_to_all_splits
 
+    _check_eager_kernel_gap(engine)
+    if isinstance(traced, TracedPipeline):
+        return pipeline_firing_cost(traced, engine, micro_batches, loads, launcher)
     workload = traced.workload
     peers = engine.parallelism.get("expert_parallel", 1)
-    if engine.eager_kernel_gap_ns is None:
-        raise ValueError(
-            "the engine holds no eager kernel gap: pass eager_kernel_gap_ns "
-            "(MachineProfile.eager_kernel_gap_ns) to cost its launches"
-        )
     reads = operator_reads(traced, engine, loads)
     config = Path(engine.config)
     issued: list[PendingLaunch] = []

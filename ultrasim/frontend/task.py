@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,9 +21,35 @@ Work = TypeVar("Work", contravariant=True)
 
 
 @dataclass(frozen=True)
+class StageTimes:
+    """One pipeline stage's split of the program's finish, read on one rank of the stage: its GPU
+    compute operations, its exposed wait (from the moment the rank asks for each message to its
+    arrival) and the rest, which holds the waits on collectives and sends and the host's time."""
+
+    compute_s: float
+    exposed_wait_s: float
+    other_idle_s: float
+
+    @classmethod
+    def read(cls, graph, timeline, rank: int) -> StageTimes:
+        """`rank`'s times in `timeline`, a launch of the decoded `graph`. The timeline holds a send
+        and a receive alike, as compute operations of no duration; `graph` tells which is which."""
+        compute_ns = graph.gpu_compute_ns(rank)
+        receive_spans = [
+            timeline.compute_times[rank, position]
+            for position, operation in enumerate(graph.operations(rank))
+            if operation.action == "receive"
+        ]
+        exposed_wait_ns = sum(finish_ns - start_ns for start_ns, finish_ns in receive_spans)
+        other_idle_ns = timeline.program_finish_ns - compute_ns - exposed_wait_ns
+        return cls(compute_ns / 1e9, exposed_wait_ns / 1e9, other_idle_ns / 1e9)
+
+
+@dataclass(frozen=True)
 class SimCall:
     """One simulate call: `workload` on `config`, the program's finish, rank 0's operator and
-    collective time, the walls, and `uses`, the times the task charges it. A serving step cost
+    collective time, the walls, `uses`, the times the task charges it, and `stage_times`, one entry
+    a pipeline stage (empty: the workload has no stages to report). A serving step cost
     keeps no `workload` (None): nothing reads it after `read`, and the engine keeps one cost a
     step shape for the whole simulation (`VllmEngine.costs`), so workloads kept would grow with
     every shape it meets."""
@@ -38,6 +64,7 @@ class SimCall:
     launch_s: float
     kernel_device_s: float
     uses: int
+    stage_times: tuple[StageTimes, ...] = ()
 
     @classmethod
     def read(
@@ -49,10 +76,13 @@ class SimCall:
         lower_s: float,
         launch_s: float,
         uses: int,
+        stage_ranks: Sequence[int] = (),
     ) -> SimCall:
         """`timeline` of `workload`: compute is rank 0's GPU compute durations; collectives are
-        rank 0's spans in the timeline, since no workload holds them."""
-        compute_ns = read_op_graph(workload).gpu_compute_ns(0)
+        rank 0's spans in the timeline, since no workload holds them. `stage_ranks`: the first rank
+        of each pipeline stage, in stage order, whose `StageTimes` are read."""
+        graph = read_op_graph(workload)
+        compute_ns = graph.gpu_compute_ns(0)
         spans = timeline.collective_times.items()
         collective_ns = sum(
             finish_ns - start_ns for (rank, _), (start_ns, finish_ns) in spans if rank == 0
@@ -68,6 +98,7 @@ class SimCall:
             launch_s,
             timeline.kernel_device_time_ns / 1e9,
             uses,
+            tuple(StageTimes.read(graph, timeline, rank) for rank in stage_ranks),
         )
 
 
@@ -81,7 +112,8 @@ class TaskResult:
     the traced rank's recorded FLOPs over its forward and backward passes, with the operations run
     again inside activation recomputation (`rank_hardware_flops`) and without them
     (`rank_model_flops`), and that rank's device ms by operator name (`operator_to_ms`), the closing
-    parts' among them; other work leaves these empty."""
+    parts' among them; other work leaves these empty. With pipeline parallelism one rank of each
+    stage is traced: the FLOPs are the mean of these ranks, and the device ms their sum."""
 
     phases: tuple[Phase, ...]
     sim_calls: tuple[SimCall, ...]
@@ -106,7 +138,7 @@ class Task(Protocol[Work]):
 @dataclass(frozen=True, eq=False)
 class PendingLaunch:
     """One launch of `workload` on `config`, issued at `issued_s` (`time.perf_counter`), its
-    timeline pending. `result()` waits for it."""
+    timeline pending; `stage_ranks` as `SimCall.read` takes them. `result()` waits for it."""
 
     config: Path
     workload: OpGraphBytes
@@ -114,6 +146,7 @@ class PendingLaunch:
     issued_s: float
     timeline: Future
     figures: dict
+    stage_ranks: tuple[int, ...]
 
     def result(self):
         """The timeline, the workload launched, and the launch as one `SimCall` used once; the
@@ -128,16 +161,22 @@ class PendingLaunch:
             figures["lower_s"],
             figures["launch_s"],
             1,
+            self.stage_ranks,
         )
         return timeline, self.workload, sim_call
 
 
 def issue_launch(
-    workload: OpGraphBytes, config: Path, launcher=None, trace_s: float = 0.0
+    workload: OpGraphBytes,
+    config: Path,
+    launcher=None,
+    trace_s: float = 0.0,
+    stage_ranks: Sequence[int] = (),
 ) -> PendingLaunch:
     """`workload` issued once on `config` with `launcher.submit`, in this process when no
     launcher is given (`_InProcessLauncher`). Whatever order launches complete in, each caller
-    collects its own with `result()`, in its code's order.
+    collects its own with `result()`, in its code's order. `stage_ranks`: the first rank of each
+    pipeline stage, for the `SimCall`'s `stage_times`.
 
     A launcher's `submit(workload, sim_config, figures, trace_s)` returns a `Future` of the
     timeline, holding the launch's error if it fails, and fills `figures` (`lower_s`, `launch_s`)
@@ -147,13 +186,19 @@ def issue_launch(
     launcher = launcher or _in_process
     figures = {}
     timeline = launcher.submit(workload, _sim_config(config), figures, trace_s)
-    return PendingLaunch(config, workload, trace_s, issued_s, timeline, figures)
+    return PendingLaunch(config, workload, trace_s, issued_s, timeline, figures, tuple(stage_ranks))
 
 
-def launched(workload: OpGraphBytes, config: Path, launcher=None, trace_s: float = 0.0):
+def launched(
+    workload: OpGraphBytes,
+    config: Path,
+    launcher=None,
+    trace_s: float = 0.0,
+    stage_ranks: Sequence[int] = (),
+):
     """`issue_launch(...)` waited for: the timeline, the workload launched and the launch as one
     `SimCall` used once."""
-    return issue_launch(workload, config, launcher, trace_s).result()
+    return issue_launch(workload, config, launcher, trace_s, stage_ranks).result()
 
 
 def completed_call(call, *arguments) -> Future:
@@ -235,6 +280,26 @@ def firing_table(firings: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def format_stage_section(stage_times: Sequence[StageTimes]) -> str:
+    """The `breakdown.md` section of one launch's pipeline stages, one row a stage in stage order,
+    in seconds."""
+    lines = [
+        "",
+        "## Pipeline stages",
+        "",
+        "The time of one simulated mini-batch on the first rank of each stage.",
+        "",
+        "| stage | compute_s | exposed_wait_s | other_idle_s |",
+        "| --- | --- | --- | --- |",
+    ]
+    lines += [
+        f"| {stage} | {times.compute_s:.4f} | {times.exposed_wait_s:.4f} "
+        f"| {times.other_idle_s:.4f} |"
+        for stage, times in enumerate(stage_times)
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def write_outputs(
     out: Path,
     metrics: dict,
@@ -245,8 +310,8 @@ def write_outputs(
 ) -> dict:
     """`metrics` with `firings` (one `firing_metrics` a firing) and how its times were priced
     (`build_pricing_report` over the results' pricers, host profiles and `label_to_ms`) added,
-    written to `out`/metrics.json; breakdown.md holds the firing table and the workflow's own
-    `section`."""
+    written to `out`/metrics.json; breakdown.md holds the firing table, the stages of each
+    simulation call with more than one pipeline stage, and the workflow's own `section`."""
     import json
 
     from ultrasim.frontend.compute_modeling.pricing import build_pricing_report
@@ -266,5 +331,13 @@ def write_outputs(
         )
     )
     (out / "metrics.json").write_text(json.dumps(metrics, indent=1) + "\n", encoding="utf-8")
-    (out / "breakdown.md").write_text(firing_table(metrics["firings"]) + section, encoding="utf-8")
+    stage_sections = "".join(
+        format_stage_section(call.stage_times)
+        for result in results.values()
+        for call in result.sim_calls
+        if len(call.stage_times) > 1
+    )
+    (out / "breakdown.md").write_text(
+        firing_table(metrics["firings"]) + stage_sections + section, encoding="utf-8"
+    )
     return metrics

@@ -664,7 +664,9 @@ def _operation_times(program: SimProgram, finish: np.ndarray) -> tuple[dict, dic
     """Each collective, then each compute operation, by rank and position, as (start, finish)
     in ns. A collective starts when its last predecessor finished, and finishes when its output is
     ready on the rank, which is when its first wait completes. A launch completes at once, so its
-    own finish is not that. A compute operation ran for its duration up to its finish."""
+    own finish is not that. A compute operation ran for its duration up to its finish; one of no
+    duration starts when its last predecessor finished, so a receive, which the lowering makes such
+    an operation, spans its wait for the message."""
 
     def owners_and_targets(table) -> tuple[np.ndarray, np.ndarray]:
         offsets, targets = (
@@ -689,7 +691,8 @@ def _operation_times(program: SimProgram, finish: np.ndarray) -> tuple[dict, dic
     compute = (kinds == int(OperationKind.COMPUTE)) & (
         np.asarray(program.op_ranks) < program.world_size
     )
-    compute_start = finish - np.asarray(program.op_duration_ns, dtype=np.int64)
+    duration_ns = np.asarray(program.op_duration_ns, dtype=np.int64)
+    compute_start = np.where(duration_ns == 0, start, finish - duration_ns)
 
     def keyed(mask: np.ndarray, began: np.ndarray, ended: np.ndarray) -> dict:
         return {

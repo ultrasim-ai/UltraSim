@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 UltraSim Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""The kernel's times on small workloads: a compute operation's start, a collective's and a send's
-time against the fluid `FlowEngine`, a send's hold of its lane, and a message's packets. A launch
-that seals a failure or leaves an operation or a flow unsettled raises, so every passing launch had
-`failure == 0`."""
+"""The kernel's times on small workloads: a compute operation's and a receive's start, a
+collective's and a send's time against the fluid `FlowEngine`, a send's hold of its lane, and a
+message's packets. A launch that seals a failure or leaves an operation or a flow unsettled
+raises, so every passing launch had `failure == 0`."""
 
 import pytest
 
@@ -89,6 +89,28 @@ def test_kernel_send_holds_lane_until_sent():
     start_ns, finish_ns = timeline.compute_times[0, 1]
     assert 1_000 + 83_886 < start_ns <= timeline.compute_times[1, 0][1] - 1_000
     assert finish_ns == start_ns + 100
+
+
+@pytest.mark.parametrize(
+    ("compute_ns", "min_wait_ns", "max_wait_ns"),
+    [
+        # 1 MiB at 100 Gb/s arrives 83,886 ns or more after 0, and before 1 ms
+        pytest.param(5_000, 83_886 - 5_000, 1_000_000 - 5_000, id="message arrives later"),
+        pytest.param(1_000_000, 0, 0, id="message arrived earlier"),
+    ],
+)
+def test_kernel_receive_starts_after_predecessor(compute_ns, min_wait_ns, max_wait_ns):
+    builder = OpGraphBuilder(2)
+    message = builder.add_message(0, 1, 1 << 20)
+    builder.add_send(0, "send", builders.gpu_lane(1), message, launch_latency_ns=1_000)
+    compute = builder.add_compute(1, "compute", builders.GPU_STREAM, compute_ns)
+    receive = builder.add_receive(1, "receive", builders.GPU_STREAM, message, after=[compute])
+
+    timeline = kernel_result(SimProgram.compile(builder.build(), builders.mesh_config(2)))
+
+    start_ns, finish_ns = timeline.compute_times[1, receive]
+    assert start_ns == compute_ns
+    assert min_wait_ns <= finish_ns - start_ns <= max_wait_ns
 
 
 @pytest.mark.parametrize(

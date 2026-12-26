@@ -868,6 +868,137 @@ def tiny_hf_config(
 
 
 # ---------------------------------------------------------------------------------------------
+# Pipeline stages of a training mini-batch
+
+
+def build_stage_schedule(
+    stage_index: int, stage_count: int, micro_batch_count: int, boundary_bytes: int
+) -> tuple:
+    """Stage `stage_index`'s events in a 1F1B mini-batch of at least `stage_count` micro-batches:
+    a forward pass warms up each stage after it, then forward and backward passes alternate, then
+    the backward passes left run. Each exchange with the neighbours issues its transfers, waits for
+    each and drains once."""
+    from ultrasim.frontend.training import pipeline
+
+    lower, upper = stage_index - 1, stage_index + 1
+    events: list = []
+
+    def exchange(*transfers: tuple[bool, int]) -> None:
+        issued = [
+            pipeline.Transfer(is_send, peer, boundary_bytes)
+            for is_send, peer in transfers
+            if 0 <= peer < stage_count
+        ]
+        if issued:
+            first = len(events)
+            events.extend(issued)
+            events.extend(pipeline.TransferWait(first + index) for index in range(len(issued)))
+            events.append(pipeline.Drain())
+
+    warmup_count = stage_count - 1 - stage_index
+    alternating_count = micro_batch_count - warmup_count
+    for _ in range(warmup_count):
+        exchange((False, lower))
+        events.append(pipeline.PassStart(is_backward=False))
+        exchange((True, upper))
+    exchange((False, lower))
+    for index in range(alternating_count):
+        events.append(pipeline.PassStart(is_backward=False))
+        exchange((True, upper), (False, upper))
+        events.append(pipeline.PassStart(is_backward=True))
+        if index + 1 < alternating_count:
+            exchange((True, lower), (False, lower))
+        else:
+            exchange((True, lower))
+    for _ in range(warmup_count):
+        exchange((False, upper))
+        events.append(pipeline.PassStart(is_backward=True))
+        exchange((True, lower))
+    return tuple(events)
+
+
+def build_pipeline_stages(
+    stage_count: int,
+    micro_batch_count: int,
+    *,
+    tensor_parallel_size: int = 1,
+    data_parallel_size: int = 1,
+    boundary_bytes: int = 4096,
+) -> tuple:
+    """The `StageTrace` of each of `stage_count` stages, recorded on the first rank of its block of
+    tensor parallel x data parallel ranks, tensor parallel innermost: each pass a compute, and at
+    tensor parallel > 1 an all-reduce of 1,024 bytes and its wait; the events of
+    `build_stage_schedule`; a gradient zeroing of one compute; at data parallel > 1 a gradient sync,
+    a reduce-scatter of 1,000 bytes a stage up to it and its wait; an optimizer step of an
+    all-reduce of 4 bytes over the world, its wait and a compute. Stage s holds 100 x (s + 1)
+    dense parameters, and its computes do 1,000 x (s + 1) FLOPs forward and twice that backward."""
+    from ultrasim.frontend import tracing
+    from ultrasim.frontend.training.pipeline import StageTrace
+
+    block_size = tensor_parallel_size * data_parallel_size
+    world_size = stage_count * block_size
+
+    def compute(name: str, **fields) -> tracing.Operation:
+        return tracing.Operation(name=name, **fields)
+
+    def launch_and_wait(kind, payload_bytes, group, launch_id, **fields) -> list:
+        name = kind.name.lower()
+        return [
+            tracing.Operation(
+                name=name,
+                bytes=payload_bytes,
+                collective=kind,
+                group_ranks=tuple(group),
+                launch_id=launch_id,
+                **fields,
+            ),
+            tracing.Operation(name=f"{name}_wait", waited_launch_id=launch_id, **fields),
+        ]
+
+    stages = []
+    for stage_index in range(stage_count):
+        first_rank = stage_index * block_size
+        tensor_group = range(first_rank, first_rank + tensor_parallel_size)
+        data_group = range(first_rank, first_rank + block_size, tensor_parallel_size)
+        flops = 1_000 * (stage_index + 1)
+        operations = []
+        for name, is_backward in (("mm.default", False), ("mm_backward.default", True)):
+            operations.append(compute(name, flops=flops * (1 + is_backward), backward=is_backward))
+            if tensor_parallel_size > 1:
+                operations += launch_and_wait(
+                    CollectiveKind.ALL_REDUCE,
+                    1_024,
+                    tensor_group,
+                    int(is_backward),
+                    backward=is_backward,
+                )
+        gradient_sync = []
+        if data_parallel_size > 1:
+            gradient_sync = launch_and_wait(
+                CollectiveKind.REDUCE_SCATTER, 1_000 * (stage_index + 1), data_group, 0
+            )
+        optimizer_step = [
+            *launch_and_wait(CollectiveKind.ALL_REDUCE, 4, range(world_size), 0),
+            compute("_fused_adam_.default"),
+        ]
+        scopes = {
+            "gradient_sync": tracing.Trace(world_size, gradient_sync),
+            "optimizer_step": tracing.Trace(world_size, optimizer_step),
+            "gradient_zeroing": tracing.Trace(world_size, [compute("zero_.default")]),
+        }
+        parameter_count = 100 * (stage_index + 1)
+        stages.append(
+            StageTrace(
+                stage_index,
+                tracing.Trace(world_size, operations, scopes=scopes),
+                {"expert": 0, "dense": parameter_count, "gradient_elements": parameter_count},
+                build_stage_schedule(stage_index, stage_count, micro_batch_count, boundary_bytes),
+            )
+        )
+    return tuple(stages)
+
+
+# ---------------------------------------------------------------------------------------------
 # Compute pricing: efficiency models, profiling tables, fused kernels
 
 

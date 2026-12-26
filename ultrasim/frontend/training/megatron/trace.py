@@ -42,6 +42,7 @@ import torch.distributed as dist
 from megatron.core import parallel_state
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from megatron.core.tensor_parallel.random import CudaRNGStatesTracker
 from megatron.core.transformer import identity_op, transformer_layer
@@ -56,12 +57,23 @@ from ultrasim.frontend.memory.tracker import StorageType
 from ultrasim.frontend.training.megatron import fused_operators
 from ultrasim.frontend.training.megatron.model import megatron_provider
 from ultrasim.frontend.training.megatron.ops import OP_NAMESPACE_TO_LIBRARY
+from ultrasim.frontend.training.pipeline import (
+    Drain,
+    PassStart,
+    ScheduleEvent,
+    StageTrace,
+    Transfer,
+    TransferWait,
+)
 
 # The libraries whose kernels a trace replaces with fakes (`fakify`) are loaded before it begins:
 # TE's functions and, through TE, flash-attention's custom ops, and apex's weight-gradient GEMMs,
 # which Megatron itself imports only as it builds a layer
 for _library in OP_NAMESPACE_TO_LIBRARY.values():
     importlib.import_module(_library)
+
+# Megatron's own, which an installed `PipelinePeer` replaces
+_megatron_communicate = P2PCommunicator._communicate
 
 
 def _patch(stack: contextlib.ExitStack, owner, name: str, value) -> None:
@@ -416,11 +428,9 @@ class PipelinePeer:
     def install(self, stack: contextlib.ExitStack, fake_mode) -> None:
         """Megatron's `P2PCommunicator._communicate` (megatron-core 0.16.1 p2p_communication.py:254)
         with the peer's half replaced until `stack` closes: the receive buffers made as Megatron
-        makes them, under `fake_mode` on the model's device; nothing is sent, since no pipeline time
-        model reads it (`engine.cached_trace` refuses PP > 1).
+        makes them, under `fake_mode` on the model's device; nothing is sent or recorded, since a
+        stage's transfers come from its order run (`record_stage_schedule`).
         """
-        from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
-
         peer = self
         model_device = torch.device("cuda", torch.cuda.current_device())
 
@@ -455,6 +465,115 @@ class PipelinePeer:
             return received[0], received[1], None
 
         _patch(stack, P2PCommunicator, "_communicate", communicate)
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecordedWork:
+    """The work object of the transfer at `transfer_index` of `events`; a wait on it is recorded
+    there."""
+
+    events: list[ScheduleEvent]
+    transfer_index: int
+
+    def wait(self) -> None:
+        self.events.append(TransferWait(self.transfer_index))
+
+
+def record_stage_schedule(
+    forward, provider, rows, boundary_shape: tuple[int, ...], micro_batch_count: int
+) -> tuple[ScheduleEvent, ...]:
+    """The traced stage's order: Megatron's own schedule run for a training mini-batch of
+    `micro_batch_count` micro-batches of `rows` on the DDP model `forward`, its passes, transfers,
+    waits and drains recorded in the order it issues them. It runs inside the stage's trace, which
+    records none of it, and runs no model code: Megatron's two pass functions return tensors of
+    `boundary_shape`, what one micro-batch sends across a stage boundary, and Megatron's
+    `_communicate` runs as written, also where a `PipelinePeer` is installed.
+
+    `variable_seq_lengths` is off for the run alone, since with it Megatron reads each receive's
+    shape from a tensor that nothing sends. A config with `finalize_model_grads_func` is refused:
+    run here, it would take its operations out of the `gradient_sync` recorded after it. Every
+    patch is undone on exit."""
+    from megatron.core.pipeline_parallel import get_forward_backward_func, schedules
+
+    if provider.finalize_model_grads_func is not None:
+        raise ValueError(
+            "finalize_model_grads_func is set: the schedule would finalize the gradients in the "
+            "order run, before the trace records their sync; leave it unset"
+        )
+    is_first_stage = parallel_state.is_pipeline_first_stage()
+    is_last_stage = parallel_state.is_pipeline_last_stage()
+    events: list[ScheduleEvent] = []
+
+    def build_boundary_tensor() -> torch.Tensor:
+        return torch.empty(boundary_shape, dtype=provider.pipeline_dtype, device="cuda")
+
+    def start_forward(*_, **__):
+        events.append(PassStart(is_backward=False))
+        # the last stage's output is its loss; the second value is the micro-batch's token count
+        output = torch.zeros((), device="cuda") if is_last_stage else build_boundary_tensor()
+        return [output], 0
+
+    def start_backward(*_, **__):
+        events.append(PassStart(is_backward=True))
+        return [None if is_first_stage else build_boundary_tensor()]
+
+    def record_transfers(point_to_point_ops) -> list[_RecordedWork]:
+        works = []
+        for op in point_to_point_ops:
+            works.append(_RecordedWork(events, len(events)))
+            events.append(
+                Transfer(
+                    is_send=op.op is dist.isend,
+                    # a rank's position in the pipeline group is its stage
+                    peer_stage=op.group_peer,
+                    payload_bytes=op.tensor.numel() * op.tensor.element_size(),
+                )
+            )
+        return works
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(tracing.unrecorded())
+        _patch(stack, P2PCommunicator, "_communicate", _megatron_communicate)
+        _patch(stack, schedules, "forward_step", start_forward)
+        _patch(stack, schedules, "backward_step", start_backward)
+        _patch(stack, dist, "batch_isend_irecv", record_transfers)
+        _patch(stack, torch.cuda, "synchronize", lambda *_, **__: events.append(Drain()))
+        _patch(stack, provider, "variable_seq_lengths", False)
+        get_forward_backward_func()(
+            forward_step_func=None,
+            data_iterator=iter(()),
+            model=[forward],
+            num_microbatches=micro_batch_count,
+            seq_length=sum(row.tokens for row in rows),
+            micro_batch_size=1,
+            forward_only=False,
+        )
+    return tuple(events)
+
+
+def megatron_pipeline_stages(
+    model: dict, parallelism: dict, rows, record, micro_batch_count: int
+) -> tuple[StageTrace, ...]:
+    """Every pipeline stage of a training mini-batch of `micro_batch_count` micro-batches of `rows`,
+    in stage order: its work, `megatron_micro_batch`'s one micro-batch through `record`, and its
+    order (`record_stage_schedule`), taken in the same trace. The stages share one `PipelinePeer`,
+    whose boundary shape stage 0's send sets for the later stages."""
+    peer = PipelinePeer()
+    schedules = []
+
+    def record_work_then_order(stack, forward, provider, *arguments) -> None:
+        record(stack, forward, provider, *arguments)
+        schedules.append(
+            record_stage_schedule(forward, provider, rows, peer.boundary_shape, micro_batch_count)
+        )
+
+    stages = []
+    for stage in range(parallelism["pipeline_parallel"]):
+        workload, parameters = megatron_micro_batch(
+            model, parallelism, rows, True, record_work_then_order, stage=stage, peer=peer
+        )
+        stages.append(StageTrace(stage, workload, parameters, schedules[stage]))
+    return tuple(stages)
 
 
 def megatron_stage_micro_batches(

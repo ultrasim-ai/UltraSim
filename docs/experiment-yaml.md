@@ -144,6 +144,47 @@ The sequences of one step of the workload are the global batch. When they are mo
 `training.local_batch_size` times the count of FSDP groups, torchtitan accumulates gradients over
 several micro-batches.
 
+### Pipeline parallelism with Megatron
+
+Megatron takes `pipeline_model_parallel_size` above 1. UltraSim then simulates Megatron's 1F1B
+schedule of the whole mini-batch. The step time is structurally verified, and its fidelity is
+unmeasured. [Output](output.md#pipeline-stages) describes the times of each pipeline stage.
+
+With `pipeline_model_parallel_size` above 1, UltraSim refuses these when it reads the options,
+before any trace:
+
+| Refused | Why |
+| --- | --- |
+| `virtual_pipeline_model_parallel_size` above 1 | Only the 1F1B schedule without virtual stages is modelled. |
+| `expert_model_parallel_size` above 1 | Expert parallelism is not modelled across pipeline stages. |
+| A model with MoE layers | Only a dense model is modelled across pipeline stages. |
+| `overlap_grad_reduce: true` | The option is not modelled across pipeline stages. |
+| `optimizer_cpu_offload: true` | The option is not modelled across pipeline stages. |
+| A layer count (`num_layers`, else the model's own count) that `pipeline_model_parallel_size` does not divide | An uneven split is not modelled. |
+
+It refuses tied embeddings later, when it builds the model, because the all-reduce of the embedding
+group is not traced.
+
+`overlap_p2p_comm` is not an option that UltraSim takes, so UltraSim refuses it at any pipeline size.
+[`ultrasim calibrate --type gpu`](calibration.md) also refuses an experiment with
+`pipeline_model_parallel_size` above 1.
+
+The simulation of a pipeline has two known limits:
+
+- A real Megatron run with `variable_seq_lengths` on sends one more small message for the shape of
+  each tensor, and waits for the GPU once more for each transfer. UltraSim leaves both out, so the
+  simulated step is shorter by that time.
+- A simulated send finishes when its last packet leaves the sender, also before the receiver asks
+  for it. With NCCL 2.29.2, a real send has credit for about 1 MiB a channel and then waits for the
+  receiver, and over InfiniBand no data leaves before the receive is posted. The simulation
+  therefore releases the sender early, mostly in the warm-up of the first stage. The exposed wait
+  and the other idle time of a stage can be wrong, while the step time changes less.
+
+The cost of a simulation grows with the count of micro-batches. Without a pipeline, UltraSim
+simulates one micro-batch and multiplies its time. With a pipeline, it simulates every micro-batch
+of the mini-batch in one kernel run. The sim image and the kernel run time therefore grow with that
+count. UltraSim refuses a sim image that does not fit on the GPU that runs the simulation.
+
 ## `serving`
 
 Simulate vLLM while it serves the requests of the workload.

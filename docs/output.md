@@ -88,7 +88,7 @@ SimReport(
 
 ### Time
 
-`breakdown.md` splits the time of rank 0:
+With pipeline parallelism 1, `breakdown.md` splits the time of rank 0:
 
 | Column | Description |
 | --- | --- |
@@ -96,17 +96,44 @@ SimReport(
 | `compute_s` | The time in GPU computation. |
 | `collective_s` | The time in collectives. |
 
+With Megatron's `pipeline_model_parallel_size` above 1, `compute_s` and `collective_s` are still rank 0's. Rank 0
+is in the first pipeline stage, so they do not describe the other stages. Read [Pipeline stages](#pipeline-stages).
+One simulation then covers a whole mini-batch with its closing parts. Therefore the `gradient_zeroing`,
+`gradient_sync` and `gpu_optimizer_step` columns read 0, and their time is in `forward_backward`. A host phase
+that depends on the parameter count uses the stage with the most parameters.
+
 For Megatron training only, `breakdown.md` also holds a table under the heading `## Operators`. It lists the five
-operators with the most device time on the traced rank (rank 0).
+operators with the most device time. With pipeline parallelism 1, the table covers the traced rank (rank 0). With
+pipeline parallelism above 1, it covers one rank of each stage, and each time is the sum over these ranks.
 
 | Column | Description |
 | --- | --- |
 | `operator` | The qualified op name. The operations of a compiled region count under the region's name, except an extern call. |
-| `device_s` | The device time of the operator on the traced rank. |
-| `share` | `device_s` divided by the compute-kernel time of the traced rank. |
+| `device_s` | The device time of the operator on the ranks that the table covers. |
+| `share` | `device_s` divided by the compute-kernel time of the same ranks. |
 
 The compute-kernel time covers the forward pass, the backward pass and the closing parts, with the eager kernel
 gap. Collectives are not in the operator times or in the compute-kernel time.
+
+With pipeline parallelism above 1, the FLOP totals of the [training metrics](#training) are the mean over the
+ranks of the stages, multiplied by the count of training GPUs.
+
+### Pipeline stages
+
+With pipeline parallelism above 1, `breakdown.md` holds a table under the heading `## Pipeline stages`, with one
+row for each stage. A row gives the times of one simulated mini-batch on the first rank of the stage. UltraSim
+does not multiply them by the count of optimizer steps.
+
+In these formulas, `T` is the time at which the last rank finishes the mini-batch.
+
+| Column | Description |
+| --- | --- |
+| `stage` | The index of the pipeline stage, from 0. |
+| `compute_s` | The sum of the durations of the rank's GPU compute operations. |
+| `exposed_wait_s` | The sum, over the rank's receives, of the finish of the receive less its start. The start is the time at which the rank asks for the message. The finish is the arrival of the message, or the start if the message is already there. |
+| `other_idle_s` | `T` - `compute_s` - `exposed_wait_s`. It holds the waits on collectives and sends, and the time of the host. |
+
+A wait on a send can overlap a receive. UltraSim counts the overlap in `exposed_wait_s`.
 
 ### Memory
 

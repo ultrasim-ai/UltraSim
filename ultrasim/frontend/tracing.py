@@ -39,6 +39,7 @@ import importlib
 import json
 import math
 import weakref
+from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Iterator, NamedTuple
 
@@ -1382,8 +1383,9 @@ class Trace:
         operation of its own where above 0; a collective whose index is in `split_bytes` carries
         that row-major peers x peers matrix, the same on every rank."""
         self._check_launch_links()
+        world = RankBlock(0, self.world_size)
         groups = {
-            operation.group_ranks: _translates(operation.group_ranks, self.world_size)
+            operation.group_ranks: _translates(operation.group_ranks, world)
             for operation in self.operations
             if operation.collective is not None
         }
@@ -1391,7 +1393,13 @@ class Trace:
         calls = _add_calls(builder, self.operations, groups, split_bytes)
         for rank in range(self.world_size):
             _add_rank_operations(
-                builder, self.operations, rank, groups, calls, durations_ns, host_ns
+                RankLanes(builder, rank),
+                self.operations,
+                range(len(self.operations)),
+                groups,
+                calls,
+                durations_ns,
+                host_ns,
             )
         return builder.build()
 
@@ -1439,17 +1447,29 @@ class Trace:
         return "\n".join(lines)
 
 
-def _translates(group: tuple[int, ...], world_size: int) -> dict[int, tuple[int, ...]]:
-    """Each rank's group in the partition of the world into translates of `group`, which is
-    how an SPMD world lays out its tensor-, data- and expert-parallel groups."""
+class RankBlock(NamedTuple):
+    """The contiguous ranks that run one recording: the world, or one pipeline stage's share of
+    it. The recording is of the block's first rank."""
+
+    first_rank: int
+    size: int
+
+    @property
+    def ranks(self) -> range:
+        return range(self.first_rank, self.first_rank + self.size)
+
+
+def _translates(group: tuple[int, ...], block: RankBlock) -> dict[int, tuple[int, ...]]:
+    """Each rank's group in the partition of `block` into translates of `group`, which its first
+    rank recorded: how an SPMD block lays out its tensor-, data- and expert-parallel groups."""
     by_rank: dict[int, tuple[int, ...]] = {}
-    for base in range(world_size):
+    for base in block.ranks:
         if base in by_rank:
             continue
-        translate = tuple(rank + base for rank in group)
-        if any(rank >= world_size or rank in by_rank for rank in translate):
+        translate = tuple(rank - block.first_rank + base for rank in group)
+        if any(rank not in block.ranks or rank in by_rank for rank in translate):
             raise ValueError(
-                f"the world of {world_size} ranks is not a partition into "
+                f"the {block.size} ranks from rank {block.first_rank} are not a partition into "
                 f"translates of the group {list(group)}"
             )
         by_rank.update(dict.fromkeys(translate, translate))
@@ -1462,17 +1482,67 @@ _STREAM = HardwareResource(HardwareKind.GPU, 0)
 _HOST = HardwareResource(HardwareKind.CPU, 0)
 
 
+@dataclass
+class RankLanes:
+    """The lanes of `rank` while its operations are added to `builder` in issue order. The next
+    operation of the stream follows the positions `stream`, and every compute and launch the
+    positions `host` too, the host's latest operation; `launch_id_to_position` holds the
+    collective launches added so far."""
+
+    builder: OpGraphBuilder
+    rank: int
+    stream: list[int] = field(default_factory=list)
+    host: list[int] = field(default_factory=list)
+    launch_id_to_position: dict[int, int] = field(default_factory=dict)
+    _communicator_to_lane: dict[Hashable, HardwareResource] = field(default_factory=dict)
+
+    @property
+    def issue_predecessors(self) -> list[int]:
+        """What a compute or a launch issued now is after."""
+        return sorted({*self.stream, *self.host})
+
+    def get_communicator_lane(self, communicator: Hashable) -> HardwareResource:
+        """The lane of `communicator`, a new one above the stream at its first launch."""
+        return self._communicator_to_lane.setdefault(
+            communicator,
+            HardwareResource(HardwareKind.GPU, len(self._communicator_to_lane) + 1),
+        )
+
+    def add_host_issue(self, name: str, issue_ns: int) -> list[int]:
+        """The host operation that issues the operation `name`, where its time is above 0: its
+        position, or none."""
+        if issue_ns <= 0:
+            return []
+        self.host = [self.builder.add_compute(self.rank, f"{name}:host", _HOST, issue_ns)]
+        return self.host
+
+    def add_host_sync(self, name: str, sync_ns: int) -> None:
+        """The host waits for the stream's work so far."""
+        self.host = [self.builder.add_compute(self.rank, name, _HOST, sync_ns, after=self.stream)]
+
+    def add_launch_wait(self, name: str, launch: int, issued: Iterable[int] = ()) -> None:
+        """The stream waits for the launch at position `launch`, after the host operations
+        `issued`."""
+        self.stream = [
+            self.builder.add_wait(
+                self.rank, name, _STREAM, [launch], after=sorted({*self.stream, launch, *issued})
+            )
+        ]
+
+
 def _add_calls(
     builder: OpGraphBuilder,
-    operations: list[Operation],
+    operations: Sequence[Operation],
     groups: dict[tuple[int, ...], dict[int, tuple[int, ...]]],
     split_bytes: dict[int, tuple[int, ...]],
 ) -> dict[tuple[int, tuple[int, ...]], int]:
     """(operation index, group) -> its call: one call a collective operation and translate of its
-    group, every rank of that translate launching it."""
+    group, every rank of that translate launching it. `groups` holds each recorded group's
+    translates in the ranks that run `operations` (`_translates`); a collective whose group it
+    lacks is left to the caller."""
     calls = {}
     for index, operation in enumerate(operations):
-        if operation.collective is None:
+        if operation.collective is None or operation.group_ranks not in groups:
             continue
         for group in dict.fromkeys(groups[operation.group_ranks].values()):
             calls[index, group] = builder.add_collective(
@@ -1485,15 +1555,16 @@ def _add_calls(
 
 
 def _add_rank_operations(
-    builder: OpGraphBuilder,
-    operations: list[Operation],
-    rank: int,
+    lanes: RankLanes,
+    operations: Sequence[Operation],
+    indices: range,
     groups: dict[tuple[int, ...], dict[int, tuple[int, ...]]],
     calls: dict[tuple[int, tuple[int, ...]], int],
-    durations_ns: list[int],
-    host_ns: list[int],
+    durations_ns: Sequence[int],
+    host_ns: Sequence[int],
 ) -> None:
-    """One rank's operations. Compute and waits are on the stream, which a wait rejoins; each
+    """The operations at `indices` of one rank's `operations`, added to its `lanes` after what they
+    hold. Compute and waits are on the stream, which a wait rejoins; each
     communicator runs its launches in order on a lane of its own (NCCL's one queue a
     communicator), so a launch whose communicator has an earlier launch in flight starts when that
     one ends, and the stream does not wait for it. The host issues every operation in order on its
@@ -1501,39 +1572,30 @@ def _add_rank_operations(
     and launch is after the latest host operation. A host sync is itself a host operation, after
     the stream's work so far; what follows it waits for it through the host. A wait with a host
     time is after its host operation, but the host does not wait for the collective."""
-    stream: list[int] = []
-    host: list[int] = []
-    launch_id_to_position: dict[int, int] = {}
-    group_to_lane: dict[tuple[int, ...], HardwareResource] = {}
-    for index, operation in enumerate(operations):
+    builder, rank = lanes.builder, lanes.rank
+    for index in indices:
+        operation = operations[index]
         name = f"{index}_{operation.name}"
-        issue_ns = host_ns[index]
         if operation.host_sync:
-            host = [builder.add_compute(rank, name, _HOST, issue_ns, after=stream)]
+            lanes.add_host_sync(name, host_ns[index])
             continue
-        issued = []
-        if issue_ns > 0:
-            host = [builder.add_compute(rank, f"{name}:host", _HOST, issue_ns)]
-            issued = host
+        issued = lanes.add_host_issue(name, host_ns[index])
         if operation.waited_launch_id is not None:
-            launch = launch_id_to_position[operation.waited_launch_id]
-            stream = [
-                builder.add_wait(
-                    rank, name, _STREAM, [launch], after=sorted({*stream, launch, *issued})
-                )
-            ]
+            launch = lanes.launch_id_to_position[operation.waited_launch_id]
+            lanes.add_launch_wait(name, launch, issued)
         elif operation.collective is not None:
             group = groups[operation.group_ranks][rank]
-            lane = group_to_lane.setdefault(
-                group, HardwareResource(HardwareKind.GPU, len(group_to_lane) + 1)
-            )
-            launch_id_to_position[operation.launch_id] = builder.add_launch(
-                rank, name, lane, calls[index, group], after=sorted({*stream, *host})
+            lanes.launch_id_to_position[operation.launch_id] = builder.add_launch(
+                rank,
+                name,
+                lanes.get_communicator_lane(group),
+                calls[index, group],
+                after=lanes.issue_predecessors,
             )
         else:
-            stream = [
+            lanes.stream = [
                 builder.add_compute(
-                    rank, name, _STREAM, durations_ns[index], after=sorted({*stream, *host})
+                    rank, name, _STREAM, durations_ns[index], after=lanes.issue_predecessors
                 )
             ]
 
