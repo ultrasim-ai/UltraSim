@@ -168,6 +168,17 @@ def _calculate_softmax_cycles(perf_model: PerfModel, operation) -> int | None:
     return perf_model.softmax_full_seq(column_count, math.prod(row_sizes), 1)
 
 
+def _calculate_rms_norm_cycles(perf_model: PerfModel, operation) -> int | None:
+    """An RMSNorm over the last dimension, which a trace on a CUDA device records as one
+    operation."""
+    shape = _get_shape(operation, 0)
+    positional, _ = operation.arguments
+    if not shape or len(positional) < 2 or list(positional[1]) != [shape[-1]]:
+        return None
+    *row_sizes, hidden_size = shape
+    return perf_model.rms_layer(hidden_size, math.prod(row_sizes), 1, "prefill")
+
+
 def _calculate_embedding_cycles(perf_model: PerfModel, operation) -> int | None:
     table, indices = _get_shape(operation, 0), _get_shape(operation, 1)
     if table is None or indices is None or len(table) != 2:
@@ -192,6 +203,7 @@ _NAME_TO_CALCULATION = {
     "silu.default": _calculate_silu_cycles,
     "_softmax.default": _calculate_softmax_cycles,
     "embedding.default": _calculate_embedding_cycles,
+    "_fused_rms_norm.default": _calculate_rms_norm_cycles,
     "add.Tensor": _calculate_add_cycles,
     "add_.Tensor": _calculate_add_cycles,
 }

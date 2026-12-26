@@ -87,6 +87,7 @@ instruction. `rows` is the product of all the other sizes of the tensor.
 | Starts with `_scaled_dot_product_` | `scaled_dot_product_attention` with a query `(B, Hq, S, D)` and a key `(B, Hk, S_kv, D)`, where `Hq` is a multiple of `Hk`. | `flash_attention(Hq, Hk, D, S, S_kv, B, mode)` |
 | `silu.default` | SiLU with an output `(..., N)`. | `ceil(N / VLEN) * 6 * V_BASIC * rows` |
 | `_softmax.default` | Softmax along a dimension of size `N`. | `softmax_full_seq(N, rows, 1)` |
+| `_fused_rms_norm.default` | `torch.nn.RMSNorm` over the last dimension, of size `H`, in a trace with `device="cuda"`. | `rms_layer(H, rows, 1, "prefill")` |
 | `embedding.default` | An embedding with a table `(V, H)`. `rows` is the count of indices. | `embeddings(H, rows, 1, "prefill")` |
 | `add.Tensor`, `add_.Tensor` | An add of two tensors of one shape `(..., H)`. | `residual(H, rows, 1, "prefill")` |
 
@@ -117,8 +118,10 @@ The pricer returns 0 for the operations below and counts them:
 
 - Every operation that is not in the table, such as `mul`, `pow`, `log_softmax` and a change of dtype.
 - An operation in the table whose shapes do not match, such as an add with a number or with a broadcast shape.
-- The norm layers. `torch.nn.RMSNorm` records one operation or several, by the device of the trace, and
-  `torch.nn.LayerNorm` records `native_layer_norm.default`. None of these is priced.
+- `torch.nn.RMSNorm` in a trace with the default device. That trace records the norm as several elementwise
+  operations (`pow`, `mean`, `add_`, `rsqrt`, `mul`), and PLENA has a term for the whole norm only. Trace with
+  `device="cuda"` to get the norm as one operation, which the pricer prices.
+- `torch.nn.LayerNorm`, which records `native_layer_norm.default`. PLENA has no term for it.
 - Every backward operation, because PLENA models inference. `backward_count` counts them.
 
 A bias in `addmm.default` also adds no time, but no counter holds it.

@@ -114,6 +114,18 @@ def build_perf_model() -> PerfModel:
             192,
             id="softmax_first_dimension",
         ),
+        # 10 setup cycles + 1 vector x 8 x 1024 rows
+        pytest.param(
+            build_operation(
+                "_fused_rms_norm.default",
+                build_tensor(2, 512, 2048),
+                [2048],
+                build_tensor(2048),
+                None,
+            ),
+            8_202,
+            id="rms_norm",
+        ),
         # 3 setup cycles + 1024 rows
         pytest.param(
             build_operation("embedding.default", build_tensor(32000, 2048), build_tensor(2, 512)),
@@ -160,6 +172,11 @@ def test_plena_pricer_charges_cycles(operation, cycles):
         pytest.param(
             build_operation("native_layer_norm.default", build_tensor(2, 512, 2048), [2048]),
             id="layer_norm",
+        ),
+        # PLENA's norm is over the hidden size alone
+        pytest.param(
+            build_operation("_fused_rms_norm.default", build_tensor(2, 512, 2048), [512, 2048]),
+            id="rms_norm_over_two_dimensions",
         ),
         pytest.param(
             build_operation("_log_softmax.default", build_tensor(2, 32000), 1, False),
