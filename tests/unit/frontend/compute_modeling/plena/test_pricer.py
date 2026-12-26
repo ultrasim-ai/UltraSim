@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 UltraSim Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""`PlenaPricer.price` of one operation: the cycles of PLENA's performance model at the operation's
-shapes, and the counters of what it does not price. Each literal is worked by hand from the formulas
-of `perf_model.py` at the copied settings: `BLEN` and `M_MM` 128, `MLEN` and `VLEN` 2048."""
+"""Each literal is worked by hand from the formulas of `perf_model.py` at the copied settings:
+`BLEN` and `M_MM` 128, `MLEN` and `VLEN` 2048."""
 
 from types import SimpleNamespace
 
@@ -92,7 +91,7 @@ def build_perf_model() -> PerfModel:
         pytest.param(
             build_attention((2, 16, 1, 128), (2, 16, 512, 128)), 8_608, id="attention_decode"
         ),
-        # one query token against one key is prefill: (133 + 7 + 132 + 6) x 16 heads x 2
+        # (133 + 7 + 132 + 6) x 16 heads x 2
         pytest.param(
             build_attention((2, 16, 1, 128), (2, 16, 1, 128)), 8_896, id="attention_one_token"
         ),
@@ -108,7 +107,6 @@ def build_perf_model() -> PerfModel:
         pytest.param(
             build_operation("_softmax.default", build_tensor(2, 32000), 1, False), 192, id="softmax"
         ),
-        # the same along the first dimension
         pytest.param(
             build_operation("_softmax.default", build_tensor(32000, 2), 0, False),
             192,

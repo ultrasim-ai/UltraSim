@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 UltraSim Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""`PlenaPricer`, the pricer that gives an operation PLENA's time by `perf_model`."""
-
 from __future__ import annotations
 
 import collections
@@ -74,7 +72,6 @@ class PlenaPricer:
 
 
 def _calculate_cycles(perf_model: PerfModel, operation) -> int | None:
-    """The cycles of a forward operation; None when no term fits its name and shapes."""
     if operation.name.startswith(ATTENTION_NAME_PREFIX):
         return _calculate_attention_cycles(perf_model, operation)
     calculate = _NAME_TO_CALCULATION.get(operation.name)
@@ -82,7 +79,6 @@ def _calculate_cycles(perf_model: PerfModel, operation) -> int | None:
 
 
 def _get_shape(operation, position: int) -> tuple[int, ...] | None:
-    """The shape of the tensor at a positional argument; None when no tensor is there."""
     positional, _ = operation.arguments
     if position >= len(positional):
         return None
@@ -138,7 +134,6 @@ def _calculate_attention_cycles(perf_model: PerfModel, operation) -> int | None:
         return None
     if key_head_count == 0 or query_head_count % key_head_count:
         return None
-    # one new token against stored keys
     mode = "decode" if query_tokens == 1 and key_tokens > 1 else "prefill"
     return perf_model.flash_attention(
         query_head_count, key_head_count, head_dim, query_tokens, key_tokens, batch, mode
@@ -186,9 +181,7 @@ def _calculate_embedding_cycles(perf_model: PerfModel, operation) -> int | None:
     return perf_model.embeddings(table[1], math.prod(indices), 1, "prefill")
 
 
-def _calculate_add_cycles(perf_model: PerfModel, operation) -> int | None:
-    """A residual's cycles for any add of two tensors of one shape: a recording does not tell a
-    residual from another add."""
+def _calculate_residual_cycles(perf_model: PerfModel, operation) -> int | None:
     shape = _get_shape(operation, 0)
     if not shape or _get_shape(operation, 1) != shape:
         return None
@@ -204,6 +197,6 @@ _NAME_TO_CALCULATION = {
     "_softmax.default": _calculate_softmax_cycles,
     "embedding.default": _calculate_embedding_cycles,
     "_fused_rms_norm.default": _calculate_rms_norm_cycles,
-    "add.Tensor": _calculate_add_cycles,
-    "add_.Tensor": _calculate_add_cycles,
+    "add.Tensor": _calculate_residual_cycles,
+    "add_.Tensor": _calculate_residual_cycles,
 }
